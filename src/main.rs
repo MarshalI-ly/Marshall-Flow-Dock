@@ -2904,6 +2904,7 @@ impl App {
         let puck = self.locked && !self.search_active && !self.resizing && matches!(self.popup, Popup::None);
         if puck != self.puck {
             self.puck = puck;
+            self.tracking = false; // re-arm "mouse left the dock" detection, or auto-hide never fires again
             self.hover = None;
             self.mx = -1000.0;
             self.my = -1000.0;
@@ -2938,6 +2939,7 @@ impl App {
         }
         if self.lmode {
             self.lmode = false;
+            self.tracking = false;
             self.win_w = 0; // force the dock back to its own size and place
             self.mx = -1000.0;
             self.my = -1000.0;
@@ -3714,7 +3716,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (*p).launcher_move(((wp.0 >> 16) as u16 as i16) < 0);
                 return LRESULT(0);
             }
-            WM_LBUTTONDOWN | WM_RBUTTONUP | WM_MOUSELEAVE => return LRESULT(0),
+            WM_MOUSELEAVE => {
+                (*p).tracking = false;
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONUP => return LRESULT(0),
             _ => {}
         }
     }
@@ -3746,7 +3752,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
-            WM_RBUTTONUP | WM_MOUSEWHEEL | WM_MOUSELEAVE | WM_CAPTURECHANGED => return LRESULT(0),
+            WM_MOUSELEAVE => {
+                (*p).tracking = false;
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CAPTURECHANGED => return LRESULT(0),
             _ => {}
         }
     }
