@@ -1719,7 +1719,10 @@ impl App {
             Popup::Menu => self.menu_x,
             _ => search[0] + search[2] / 2.0,
         };
-        let px = (anchor - pw / 2.0).clamp(MARGIN_X * u / 2.0, (self.win_w as f32 - pw - MARGIN_X * u / 2.0).max(0.0));
+        // clamp() panics when min > max (happens when the window is the tiny locked button), so keep min <= max
+        let px_max = (self.win_w as f32 - pw - MARGIN_X * u / 2.0).max(0.0);
+        let px_min = (MARGIN_X * u / 2.0).min(px_max);
+        let px = (anchor - pw / 2.0).clamp(px_min, px_max);
         let popup = rr([px, popup_y, pw, ph]);
         let pbtn: Vec<[f32; 4]> = self.btn_rects()
             .iter()
