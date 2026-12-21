@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Put the tag's version number into Cargo.toml
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          $c = Get-Content Cargo.toml -Raw
+          $c = [regex]::Replace($c, '(?m)^version = "[^"]*"', "version = `"$v`"", 1)
+          Set-Content Cargo.toml $c -NoNewline
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Name the file
+        shell: pwsh
+        run: Copy-Item target\release\marshall-flow.exe MarshallFlow.exe
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MarshallFlow.exe
+          generate_release_notes: true
