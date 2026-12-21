@@ -10,6 +10,10 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender, Receiver};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w, Interface, Result, PCSTR, PCWSTR, PWSTR};
@@ -53,7 +57,8 @@ const MARGIN_X: f32 = 24.0;
 const WIN_H: f32 = BODY_H + MARGIN_BOTTOM + HEAD;
 const MAX_SCALE: f32 = 1.2;
 const SIGMA: f32 = 50.0;
-const MAX_ITEMS: usize = 14;
+const MAX_ITEMS: usize = 96;
+const WM_WINKEY: u32 = WM_APP + 1;
 const RADIUS: f32 = 28.0;
 
 const SEP_W: f32 = 17.0;
@@ -1093,6 +1098,8 @@ enum Popup {
     Downloading,
     Message(String, String),
     Apps,
+    Wifi,
+    Sound,
 }
 
 enum UpResult {
@@ -1104,7 +1111,7 @@ enum UpResult {
 
 fn popup_labels(p: &Popup) -> Vec<&'static str> {
     match p {
-        Popup::None | Popup::Downloading | Popup::Apps => vec![],
+        Popup::None | Popup::Downloading | Popup::Apps | Popup::Wifi | Popup::Sound => vec![],
         Popup::Checking => vec!["Cancel"],
         Popup::UpToDate(_) | Popup::Message(..) => vec!["OK"],
         Popup::Available { .. } => vec!["Restart and update", "Cancel"],
@@ -1114,7 +1121,7 @@ fn popup_labels(p: &Popup) -> Vec<&'static str> {
 fn popup_text(p: &Popup) -> (String, String) {
     let cur = env!("CARGO_PKG_VERSION");
     match p {
-        Popup::None | Popup::Apps => (String::new(), String::new()),
+        Popup::None | Popup::Apps | Popup::Wifi | Popup::Sound => (String::new(), String::new()),
         Popup::Checking => ("Checking for updates\u{2026}".into(), "Contacting GitHub.".into()),
         Popup::UpToDate(v) => ("Marshall Flow is up to date".into(), format!("You are on version {v}.")),
         Popup::Available { tag, .. } => ("Update available".into(), format!("{tag} is ready (you have v{cur}). Restart to install it.")),
@@ -1396,7 +1403,13 @@ struct App {
     shot: bool,
     base_ui: f32,
     want_w: f32, // chosen dock length (design px), 0 = fit the content
-    extra: f32,  // spare length spread between the sections
+    dock_w: f32, // current dock length (design px)
+    first: usize, // first app shown when they don't all fit
+    qs_n: usize,
+    sliding: bool,
+    vol: (f32, bool), // volume, muted
+    nets: Vec<Net>,
+    wifi_rx: Option<Receiver<Vec<Net>>>,
     resizing: bool,
     scroll: usize,
     tiles: Vec<Option<ID3D11ShaderResourceView>>,
@@ -1444,22 +1457,104 @@ impl App {
         (self.mon.right - self.mon.left) as f32
     }
 
-    /// (scale, spare length) for the chosen dock length
+    /// (scale, dock length): apps spread over the length, and scroll when they can't fit
     fn fit(&self) -> (f32, f32) {
-        let n = body_w_design(self.items.len(), false);
-        let max = self.screen_w() / self.base_ui - 2.0 * MARGIN_X;
-        let w = if self.want_w > 0.0 { self.want_w } else { n };
-        let w = w.max(n * 0.7).min(max);
-        let k = (w / n).clamp(0.5, 1.0);
-        (self.base_ui * k, (w - n * k).max(0.0) / k)
+        let min = body_w_design(0, false) + 3.0 * (ICON + GAP);
+        let ui = self.base_ui * (self.screen_w() / self.base_ui / (min + 2.0 * MARGIN_X)).min(1.0);
+        let max = (self.screen_w() / ui - 2.0 * MARGIN_X).max(min);
+        let w = if self.want_w > 0.0 { self.want_w } else { body_w_design(self.items.len(), false) };
+        (ui, w.clamp(min, max))
+    }
+
+    /// (first app shown, how many, slot width in design px)
+    fn strip(&self) -> (usize, usize, f32) {
+        let n = self.items.len();
+        let area = self.dock_w - body_w_design(0, false);
+        let cap = (((area + GAP) / (ICON + GAP) + 0.01).floor() as usize).max(1);
+        if n <= cap {
+            (0, n, area / n.max(1) as f32)
+        } else {
+            (self.first.min(n - cap), cap, area / cap as f32)
+        }
+    }
+
+    fn app_wheel(&mut self, up: bool) {
+        let (first, shown, _) = self.strip();
+        if self.items.len() > shown {
+            self.first = if up { first.saturating_sub(1) } else { (first + 1).min(self.items.len() - shown) };
+            self.hover = self.zone_at(self.mx, self.my);
+            self.dirty = true;
+        }
     }
 
     unsafe fn resize_to(&mut self, mx: f32) {
         let half = (mx - self.win_w as f32 / 2.0).abs();
-        let n = body_w_design(self.items.len(), false);
-        let max = self.screen_w() / self.base_ui - 2.0 * MARGIN_X;
-        self.want_w = (2.0 * half / self.base_ui).max(n * 0.7).min(max);
+        let min = body_w_design(0, false) + 3.0 * (ICON + GAP);
+        let max = (self.screen_w() / self.ui - 2.0 * MARGIN_X).max(min);
+        self.want_w = (2.0 * half / self.ui).clamp(min, max);
         self.apply_size();
+    }
+
+    unsafe fn flyout(&mut self, p: Popup) {
+        if matches!(self.popup, Popup::Downloading) {
+            return;
+        }
+        self.upd_gen += 1;
+        if std::mem::discriminant(&self.popup) == std::mem::discriminant(&p) {
+            self.set_popup(Popup::None);
+            return;
+        }
+        self.end_search(false);
+        GetAsyncKeyState(1); // forget the click that opened it
+        match p {
+            Popup::Sound => self.vol = volume(),
+            Popup::Wifi => self.wifi_scan(None),
+            _ => {}
+        }
+        self.set_popup(p);
+    }
+
+    fn wifi_scan(&mut self, join: Option<String>) {
+        let (tx, rx) = channel();
+        self.wifi_rx = Some(rx);
+        std::thread::spawn(move || {
+            if let Some(name) = join {
+                if !netsh(&["wlan", "connect", &format!("name={name}")]).0 {
+                    // never used before: let Windows ask for the password
+                    unsafe { open_path("ms-availablenetworks:") };
+                }
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+            let _ = tx.send(wifi_list());
+        });
+    }
+
+    unsafe fn set_volume(&mut self, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        if let Some(e) = endpoint() {
+            let _ = e.SetMasterVolumeLevelScalar(v, std::ptr::null());
+            let _ = e.SetMute(false, std::ptr::null());
+        }
+        self.vol = (v, false);
+        self.build_popup();
+        self.dirty = true;
+        self.wake();
+    }
+
+    unsafe fn slide_to(&mut self, x: f32) {
+        if let Some(r) = self.layout().pbtn.get(1).copied() {
+            self.set_volume((x - r[0] - 8.0 * self.ui) / (r[2] - 16.0 * self.ui));
+        }
+    }
+
+    fn btn_rects(&self) -> Vec<[f32; 4]> {
+        let h = self.popup_size().1;
+        let wide_btn = [18.0, h - 46.0, POPUP_W - 36.0, 32.0];
+        match self.popup {
+            Popup::Sound => vec![[14.0, 50.0, 42.0, 38.0], [68.0, 54.0, 244.0, 30.0], wide_btn],
+            Popup::Wifi => (0..self.nets.len()).map(|i| [12.0, 46.0 + i as f32 * 38.0, POPUP_W - 24.0, 34.0]).chain([wide_btn]).collect(),
+            _ => popup_btn_design(&popup_labels(&self.popup)),
+        }
     }
 
     unsafe fn end_resize(&mut self) {
@@ -1469,7 +1564,12 @@ impl App {
     }
 
     fn popup_size(&self) -> (f32, f32) {
-        if matches!(self.popup, Popup::Apps) { (PANEL_W, PANEL_H) } else { (POPUP_W, POPUP_H) }
+        match self.popup {
+            Popup::Apps => (PANEL_W, PANEL_H),
+            Popup::Sound => (POPUP_W, 148.0),
+            Popup::Wifi => (POPUP_W, 102.0 + self.nets.len().max(1) as f32 * 38.0),
+            _ => (POPUP_W, POPUP_H),
+        }
     }
 
     fn matches(&self) -> Vec<usize> {
@@ -1504,7 +1604,7 @@ impl App {
     }
 
     fn body_x(&self) -> (f32, f32) {
-        let bw = (body_w_design(self.items.len(), self.has_div()) + self.extra) * self.ui;
+        let bw = self.dock_w * self.ui;
         ((self.win_w as f32 - bw) / 2.0, bw)
     }
 
@@ -1521,17 +1621,8 @@ impl App {
     fn app_lefts(&self) -> Vec<f32> {
         let u = self.ui;
         let (bx, _) = self.body_x();
-        let (lc, div) = (self.left_count(), self.has_div());
-        let mut x = bx + PAD * u;
-        let mut v = Vec::new();
-        for i in 0..self.items.len() {
-            if div && i == lc {
-                x += (SEP_W - GAP) * u;
-            }
-            v.push(x);
-            x += (ICON + GAP) * u;
-        }
-        v
+        let (first, _, pitch) = self.strip();
+        (0..self.items.len()).map(|i| bx + (PAD + (i as f32 - first as f32) * pitch + (pitch - ICON) / 2.0) * u).collect()
     }
 
     fn app_centers(&self) -> Vec<f32> {
@@ -1547,13 +1638,18 @@ impl App {
 
         let base = by + 48.0 * u;
         let lefts = self.app_lefts();
-        let mut x = bx + PAD * u;
+        let mut x = bx + (PAD + self.dock_w - body_w_design(0, false)) * u;
+        let (first, shown, _) = self.strip();
         let mut apps = Vec::new();
         let mut bars = Vec::new();
         let mut seps = Vec::new();
         let line = (u.round()).max(1.0);
         for (i, it) in self.items.iter().enumerate() {
             let dragged = self.dragging && self.drag_item == Some(i);
+            if !dragged && (i < first || i >= first + shown) {
+                apps.push([-9999.0, 0.0, 0.0, 0.0]); // scrolled out of view
+                continue;
+            }
             let cx = if dragged { self.drag_cx } else { lefts[i] + it.dx + ICON * u / 2.0 };
             let wd = ICON * u * it.scale;
             let lift = if dragged { 8.0 * u } else { 0.0 };
@@ -1561,16 +1657,14 @@ impl App {
             if it.hwnd.is_some() {
                 bars.push(rr([cx - 9.0 * u, by + 54.0 * u, 18.0 * u, 3.0 * u]));
             }
-            x = lefts[i] + ICON * u;
         }
         if self.has_div() {
             let lc = self.left_count();
             seps.push(rr([lefts[lc - 1] + ICON * u + 8.0 * u, by + 15.0 * u, line, 34.0 * u]));
         }
-        let gap = self.extra / 4.0;
         let mut sep = |x: &mut f32| {
-            seps.push(rr([*x + (8.0 + gap / 2.0) * u, by + 15.0 * u, line, 34.0 * u]));
-            *x += (SEP_W + gap) * u;
+            seps.push(rr([*x + 8.0 * u, by + 15.0 * u, line, 34.0 * u]));
+            *x += SEP_W * u;
         };
         sep(&mut x);
         let search = rr([x, by + 10.0 * u, SEARCH_W * u, 44.0 * u]);
@@ -1591,9 +1685,14 @@ impl App {
         let desk = rr([x + 4.0 * u, by + 10.0 * u, 16.0 * u, 44.0 * u]);
         let (pw, ph) = (self.popup_size().0 * u, self.popup_size().1 * u);
         let popup_y = self.win_h as f32 - (MARGIN_BOTTOM + BODY_H + POPUP_GAP) * u - ph;
-        let px = (search[0] + search[2] / 2.0 - pw / 2.0).clamp(MARGIN_X * u / 2.0, (self.win_w as f32 - pw - MARGIN_X * u / 2.0).max(0.0));
+        let anchor = match self.popup {
+            Popup::Wifi => qs[0] + qs[2] * 0.5 / self.qs_n as f32,
+            Popup::Sound => qs[0] + qs[2] * 1.5 / self.qs_n as f32,
+            _ => search[0] + search[2] / 2.0,
+        };
+        let px = (anchor - pw / 2.0).clamp(MARGIN_X * u / 2.0, (self.win_w as f32 - pw - MARGIN_X * u / 2.0).max(0.0));
         let popup = rr([px, popup_y, pw, ph]);
-        let pbtn: Vec<[f32; 4]> = popup_btn_design(&popup_labels(&self.popup))
+        let pbtn: Vec<[f32; 4]> = self.btn_rects()
             .iter()
             .map(|r| rr([popup[0] + r[0] * u, popup[1] + r[1] * u, r[2] * u, r[3] * u]))
             .collect();
@@ -1731,6 +1830,19 @@ impl App {
             return;
         }
         self.poll_update();
+        if let Some(found) = self.wifi_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.nets = found;
+            self.wifi_rx = None;
+            if matches!(self.popup, Popup::Wifi) {
+                self.build_popup();
+                self.apply_size();
+            }
+        }
+        // a click anywhere outside closes the wifi / sound panel
+        let fly = matches!(self.popup, Popup::Wifi | Popup::Sound);
+        if fly && GetAsyncKeyState(1) as u16 & 0x8001 != 0 && self.mx < -500.0 && !self.sliding {
+            self.set_popup(Popup::None);
+        }
         if self.search_active {
             let on = (self.caret_t.elapsed().as_millis() / 530) % 2 == 0;
             if on != self.caret_on {
@@ -1780,7 +1892,7 @@ impl App {
         let popup_open = !matches!(self.popup, Popup::None);
         let mode = if self.hidden { 0 } else if want_fast { 2 } else if popup_open { 3 } else { 1 };
         self.update_region(mode);
-        let ms = if want_fast { 16 } else if self.hidden { 250 } else { 100 };
+        let ms = if want_fast { 16 } else if fly { 30 } else if self.hidden { 250 } else { 100 };
         self.set_interval(ms);
     }
 
@@ -1893,6 +2005,14 @@ impl App {
         for b in l.bars.iter() {
             pill(&mut cb, *b, 1.6 * u, 0.95, 0.0);
         }
+        // scroll bar, only when the apps don't all fit
+        let (first, shown, _) = self.strip();
+        let n = self.items.len();
+        if n > shown {
+            let (x, w, y) = (l.body[0] + PAD * u, (self.dock_w - body_w_design(0, false)) * u, l.body[1] + 59.0 * u);
+            pill(&mut cb, rr([x, y, w, 3.0 * u]), 1.5 * u, 0.14, 0.0);
+            pill(&mut cb, rr([x + w * first as f32 / n as f32, y, w * shown as f32 / n as f32, 3.0 * u]), 1.5 * u, 0.7, 0.0);
+        }
         if self.search_active && self.caret_on {
             let line = u.round().max(1.0);
             pill(&mut cb, rr([l.search[0] + 46.0 * u + self.caret_x, l.search[1] + 12.0 * u, line, 20.0 * u]), 0.0, 0.95, 0.0);
@@ -1908,9 +2028,22 @@ impl App {
             ctx.Draw(4, 0);
             ctx.PSSetShader(&g.ps_pill, None);
             for (i, r) in l.pbtn.iter().enumerate() {
-                let base = if i == 0 { 0.26 } else { 0.14 };
-                let hov = if hv == Some(Zone::PopupBtn(i)) { 0.12 } else { 0.0 };
-                pill(&mut cb, *r, 17.0 * u, base + hov, 0.22);
+                let hov = hv == Some(Zone::PopupBtn(i));
+                let plain = if hov { 0.26 } else { 0.14 };
+                match self.popup {
+                    Popup::Sound if i == 1 => {
+                        let (x, w, mid) = (r[0] + 8.0 * u, r[2] - 16.0 * u, r[1] + r[3] / 2.0);
+                        pill(&mut cb, rr([x, mid - 3.0 * u, w, 6.0 * u]), 3.0 * u, 0.2, 0.0);
+                        pill(&mut cb, rr([x, mid - 3.0 * u, w * self.vol.0, 6.0 * u]), 3.0 * u, 0.85, 0.0);
+                        pill(&mut cb, rr([x + w * self.vol.0 - 8.0 * u, mid - 8.0 * u, 16.0 * u, 16.0 * u]), 8.0 * u, 1.0, 0.0);
+                    }
+                    Popup::Wifi if i < self.nets.len() => {
+                        let a = if self.nets[i].2 { 0.24 } else if hov { 0.16 } else { 0.0 };
+                        pill(&mut cb, *r, 14.0 * u, a, 0.0);
+                    }
+                    Popup::Wifi | Popup::Sound => pill(&mut cb, *r, 16.0 * u, plain, 0.22),
+                    _ => pill(&mut cb, *r, 17.0 * u, if i == 0 { plain + 0.12 } else { plain }, 0.22),
+                }
             }
             if let Some(Zone::Tile(i)) = hv {
                 pill(&mut cb, self.tile_rect(l.popup, i), 14.0 * u, 0.16, 0.0);
@@ -2089,6 +2222,37 @@ impl App {
             self.tex.popup = text_tex(&self.gfx.dev, s(PANEL_W), s(PANEL_H), &f);
             return;
         }
+        if matches!(self.popup, Popup::Sound | Popup::Wifi) {
+            let sound = matches!(self.popup, Popup::Sound);
+            let (h, vol, nets, busy) = (self.popup_size().1, self.vol, self.nets.clone(), self.wifi_rx.is_some());
+            let f = |hdc: HDC| {
+                let text = |t: &str, face: PCWSTR, size: f32, r: [f32; 4], align: DRAW_TEXT_FORMAT| {
+                    dt(hdc, t, face, s(size), 400, 255, RECT { left: s(r[0]), top: s(r[1]), right: s(r[0] + r[2]), bottom: s(r[1] + r[3]) },
+                       align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                };
+                let ui_font = w!("Segoe UI");
+                text(if sound { "Volume" } else { "Wi-Fi" }, ui_font, 18.0, [20.0, 12.0, 200.0, 30.0], DT_LEFT);
+                if sound {
+                    let pct = if vol.1 { "Muted".to_string() } else { format!("{}%", (vol.0 * 100.0).round()) };
+                    text(&pct, ui_font, 14.0, [210.0, 12.0, 100.0, 30.0], DT_RIGHT);
+                    text(if vol.1 { "\u{E74F}" } else { "\u{E767}" }, w!("Segoe Fluent Icons"), 20.0, [14.0, 50.0, 42.0, 38.0], DT_CENTER);
+                } else if nets.is_empty() {
+                    let t = if busy { "Searching\u{2026}" } else { "No networks. Check Wi-Fi and Location access." };
+                    text(t, ui_font, 13.0, [20.0, 46.0, 290.0, 34.0], DT_LEFT);
+                }
+                if !sound {
+                    for (i, (name, signal, on)) in nets.iter().enumerate() {
+                        let y = 46.0 + i as f32 * 38.0;
+                        text(name, ui_font, 14.0, [24.0, y, 190.0, 34.0], DT_LEFT);
+                        let right = if *on { "Connected".to_string() } else { format!("{signal}%") };
+                        text(&right, ui_font, 12.0, [216.0, y, 90.0, 34.0], DT_RIGHT);
+                    }
+                }
+                text(if sound { "Sound settings" } else { "Wi-Fi settings" }, ui_font, 14.0, [18.0, h - 46.0, POPUP_W - 36.0, 32.0], DT_CENTER);
+            };
+            self.tex.popup = text_tex(&self.gfx.dev, s(POPUP_W), s(h), &f);
+            return;
+        }
         let (title, msg) = popup_text(&self.popup);
         let labels = popup_labels(&self.popup);
         let rects = popup_btn_design(&labels);
@@ -2187,6 +2351,33 @@ impl App {
 
     unsafe fn popup_click(&mut self, i: usize) {
         match self.popup.clone() {
+            Popup::Sound | Popup::Wifi if i == usize::MAX => self.set_popup(Popup::None),
+            Popup::Sound => match i {
+                0 => {
+                    if let Some(e) = endpoint() {
+                        let _ = e.SetMute(!self.vol.1, std::ptr::null());
+                    }
+                    self.vol = volume();
+                    self.build_popup();
+                    self.dirty = true;
+                }
+                2 => {
+                    self.set_popup(Popup::None);
+                    open_path("ms-settings:sound");
+                }
+                _ => {}
+            },
+            Popup::Wifi => {
+                if let Some(n) = self.nets.get(i) {
+                    if !n.2 {
+                        let name = n.0.clone();
+                        self.wifi_scan(Some(name));
+                    }
+                } else {
+                    self.set_popup(Popup::None);
+                    open_path("ms-settings:network-wifi");
+                }
+            }
             Popup::Available { url, .. } if i == 0 => self.start_download(url),
             Popup::Available { .. } | Popup::Checking | Popup::UpToDate(_) | Popup::Message(..) => {
                 self.upd_gen += 1; // ignore any answer still on its way
@@ -2205,6 +2396,7 @@ impl App {
         }
         self.qs_key = format!("{:?}", battery());
         let n = glyphs.len() as i32;
+        self.qs_n = glyphs.len();
         let (w, h) = (s(QS_W), s(44.0));
         let f = |hdc: HDC| {
             for (i, g) in glyphs.iter().enumerate() {
@@ -2338,6 +2530,11 @@ impl App {
         let (g0, g1) = if di < lc { (0, lc) } else { (lc, n) };
         let lefts = self.app_lefts();
         let half = ICON * u / 2.0;
+        let (first, shown, pitch) = self.strip();
+        let (g0, g1) = (g0.max(first), g1.min(first + shown));
+        if g0 >= g1 {
+            return;
+        }
         self.drag_cx = mx.clamp(lefts[g0] + half, lefts[g1 - 1] + half);
         let mut best = di;
         let mut bd = f32::MAX;
@@ -2349,7 +2546,7 @@ impl App {
             }
         }
         if best != di {
-            let pitch = (ICON + GAP) * u;
+            let pitch = pitch * u;
             let it = self.items.remove(di);
             self.items.insert(best, it);
             if best > di {
@@ -2416,8 +2613,8 @@ impl App {
     }
 
     unsafe fn apply_size(&mut self) {
-        let (ui, extra) = self.fit();
-        self.extra = extra;
+        let (ui, dock_w) = self.fit();
+        self.dock_w = dock_w;
         if (ui - self.ui).abs() > 0.001 {
             self.ui = ui;
             self.build_static();
@@ -2425,7 +2622,7 @@ impl App {
         }
         let extra = if matches!(self.popup, Popup::None) { 0.0 } else { self.popup_size().1 + POPUP_GAP };
         let h = ((WIN_H + extra) * if self.resizing { self.base_ui } else { self.ui }).round() as i32;
-        let w = if self.resizing { self.screen_w() as i32 } else { ((body_w_design(self.items.len(), false) + self.extra + 2.0 * MARGIN_X) * self.ui).round() as i32 };
+        let w = if self.resizing { self.screen_w() as i32 } else { ((self.dock_w + 2.0 * MARGIN_X) * self.ui).round() as i32 };
         if w != self.win_w || h != self.win_h {
             self.win_w = w;
             self.win_h = h;
@@ -2467,12 +2664,14 @@ impl App {
         let fs = !self.shot && self.foreground_fullscreen();
         if fs && !self.paused {
             self.paused = true;
+            PAUSED.store(true, Relaxed);
             self.gfx.dup = None;
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             return;
         }
         if !fs && self.paused {
             self.paused = false;
+            PAUSED.store(false, Relaxed);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             if !self.hidden {
                 self.gfx.ensure_dup();
@@ -2491,6 +2690,12 @@ impl App {
         }
         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         self.refresh_items(false);
+        if matches!(self.popup, Popup::Sound) && !self.sliding && volume() != self.vol {
+            self.vol = volume(); // changed from the keyboard or another app
+            self.build_popup();
+            self.dirty = true;
+            self.wake();
+        }
         if self.hide_taskbar && taskbar_visible() {
             self.apply_taskbar();
         }
@@ -2546,6 +2751,9 @@ impl App {
             }
             return;
         }
+        if matches!(self.popup, Popup::Wifi | Popup::Sound) && !matches!(z, Zone::PopupBtn(_) | Zone::Qs) {
+            self.set_popup(Popup::None);
+        }
         if self.search_active && z != Zone::Search {
             self.end_search(false);
         }
@@ -2559,7 +2767,14 @@ impl App {
             }
             Zone::Search => self.begin_search(),
             Zone::Clock | Zone::Bell => press_win(Some(b'N')), // notification center + calendar
-            Zone::Qs => press_win(Some(b'A')),                 // quick settings: wifi, sound, bluetooth
+            Zone::Qs => {
+                let qs = self.layout().qs;
+                match ((self.mx - qs[0]) / qs[2] * self.qs_n as f32) as usize {
+                    0 => self.flyout(Popup::Wifi),
+                    1 => self.flyout(Popup::Sound),
+                    _ => press_win(Some(b'A')), // bluetooth / battery: Windows quick settings
+                }
+            }
             Zone::Desk => press_win(Some(b'D')),               // show desktop
             Zone::Prev => self.media_click(MediaCmd::Prev),
             Zone::Play => self.media_click(MediaCmd::Toggle),
@@ -2627,6 +2842,95 @@ impl App {
     }
 }
 
+// ---------------------------------------------------------------- Windows key opens the M search
+static DOCK: AtomicIsize = AtomicIsize::new(0);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static WIN_DOWN: AtomicBool = AtomicBool::new(false);
+static COMBO: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        if k.flags.0 & 0x10 == 0 {
+            // real key presses only, not ones sent by programs
+            let up = matches!(wp.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+            if k.vkCode == 0x5B || k.vkCode == 0x5C {
+                if !up {
+                    WIN_DOWN.store(true, Relaxed);
+                    COMBO.store(false, Relaxed);
+                } else if WIN_DOWN.swap(false, Relaxed) && !COMBO.load(Relaxed) && !PAUSED.load(Relaxed) {
+                    // a blank key before the release stops the Start menu opening
+                    keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    keybd_event(k.vkCode as u8, 0, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY, 0);
+                    let _ = PostMessageW(HWND(DOCK.load(Relaxed) as *mut c_void), WM_WINKEY, WPARAM(0), LPARAM(0));
+                    return LRESULT(1);
+                }
+            } else if !up {
+                COMBO.store(true, Relaxed); // Win+E, Win+D... keep working as usual
+            }
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+fn hook_win_key(hwnd: HWND) {
+    DOCK.store(hwnd.0 as isize, Relaxed);
+    // its own thread, so a busy dock never makes the keyboard lag
+    std::thread::spawn(|| unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), HINSTANCE::from(module), 0).is_ok() {
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+        }
+    });
+}
+
+// ---------------------------------------------------------------- volume + wifi
+type Net = (String, u8, bool); // name, signal %, connected
+
+unsafe fn endpoint() -> Option<IAudioEndpointVolume> {
+    let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?.Activate(CLSCTX_ALL, None).ok()
+}
+
+unsafe fn volume() -> (f32, bool) {
+    match endpoint() {
+        Some(e) => (e.GetMasterVolumeLevelScalar().unwrap_or(0.0), e.GetMute().map(|m| m.as_bool()).unwrap_or(false)),
+        None => (0.0, false),
+    }
+}
+
+fn netsh(args: &[&str]) -> (bool, String) {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    match std::process::Command::new(format!("{root}\\System32\\netsh.exe")).args(args).creation_flags(0x0800_0000).output() {
+        Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned()),
+        Err(_) => (false, String::new()),
+    }
+}
+
+fn wifi_list() -> Vec<Net> {
+    let value = |l: &str| l.split_once(':').map(|v| v.1.trim().to_string()).unwrap_or_default();
+    let current = netsh(&["wlan", "show", "interfaces"]).1.lines().map(str::trim).find(|l| l.starts_with("SSID")).map(value);
+    let mut v: Vec<Net> = Vec::new();
+    for l in netsh(&["wlan", "show", "networks", "mode=bssid"]).1.lines().map(str::trim) {
+        if l.starts_with("SSID ") {
+            let name = value(l);
+            let on = current.as_deref() == Some(name.as_str());
+            v.push((name, 0, on));
+        } else if let Some(pct) = l.strip_suffix('%') {
+            if let Some(n) = v.last_mut().filter(|n| n.1 == 0) {
+                n.1 = value(pct).parse().unwrap_or(0);
+            }
+        }
+    }
+    v.retain(|n| !n.0.is_empty());
+    v.sort_by_key(|n| (!n.2, 100 - n.1.min(100)));
+    v.truncate(6);
+    v
+}
+
 // ---------------------------------------------------------------- window proc
 fn lo(lp: LPARAM) -> f32 {
     (lp.0 & 0xffff) as u16 as i16 as f32
@@ -2654,6 +2958,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             (*p).mx = lo(lp);
             (*p).my = hi(lp);
+            if (*p).sliding {
+                (*p).slide_to(lo(lp));
+            }
             if (*p).resizing {
                 (*p).resize_to(lo(lp));
                 (*p).dirty = true;
@@ -2697,11 +3004,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             let z = (*p).zone_at(lo(lp), hi(lp));
             (*p).press = z;
+            if z.is_none() && matches!((*p).popup, Popup::Wifi | Popup::Sound) && !inside(&(*p).layout().popup, lo(lp), hi(lp)) {
+                (*p).set_popup(Popup::None);
+            }
             (*p).press_xy = (lo(lp), hi(lp));
             if z == Some(Zone::Grip) {
                 (*p).end_search(false);
                 (*p).resizing = true;
                 (*p).apply_size();
+            }
+            if z == Some(Zone::PopupBtn(1)) && matches!((*p).popup, Popup::Sound) {
+                (*p).sliding = true;
+                (*p).slide_to(lo(lp));
             }
             if let Some(Zone::App(i)) = z {
                 (*p).drag_item = Some(i);
@@ -2710,6 +3024,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            (*p).sliding = false;
             if (*p).resizing {
                 (*p).end_resize();
                 (*p).press = None;
@@ -2778,8 +3093,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            let up = ((wp.0 >> 16) as u16 as i16) > 0;
             if matches!((*p).popup, Popup::Apps) {
-                (*p).scroll_by(((wp.0 >> 16) as u16 as i16) < 0);
+                (*p).scroll_by(!up);
+            } else if matches!((*p).popup, Popup::Sound) {
+                let v = (*p).vol.0 + if up { 0.02 } else { -0.02 };
+                (*p).set_volume(v);
+            } else {
+                (*p).app_wheel(up);
+                (*p).wake();
+            }
+            LRESULT(0)
+        }
+        WM_WINKEY => {
+            if (*p).search_active {
+                (*p).end_search(true);
+            } else {
+                (*p).begin_search();
             }
             LRESULT(0)
         }
@@ -3095,7 +3425,13 @@ unsafe fn run() -> Result<()> {
         shot: false,
         base_ui: ui,
         want_w: std::fs::read_to_string(data_dir().join("width.txt")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0.0),
-        extra: 0.0,
+        dock_w: 0.0,
+        first: 0,
+        qs_n: 3,
+        sliding: false,
+        vol: (0.0, false),
+        nets: Vec::new(),
+        wifi_rx: None,
         resizing: false,
         scroll: 0,
         tiles: Vec::new(),
@@ -3117,6 +3453,7 @@ unsafe fn run() -> Result<()> {
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SetTimer(hwnd, TIMER_SLOW, 1000, None);
     log("7 window shown");
+    hook_win_key(hwnd);
     (*ptr).wake();
     (*ptr).tick();
     log("8 first frame drawn");
