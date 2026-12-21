@@ -1293,6 +1293,7 @@ enum Zone {
     MLogo,
     Search,
     PopupBtn(usize),
+    Grip,
     Tile(usize),
     Prev,
     Play,
@@ -1393,6 +1394,10 @@ struct App {
     qs_key: String,
     apps: Vec<(String, String)>,
     shot: bool,
+    base_ui: f32,
+    want_w: f32, // chosen dock length (design px), 0 = fit the content
+    extra: f32,  // spare length spread between the sections
+    resizing: bool,
     scroll: usize,
     tiles: Vec<Option<ID3D11ShaderResourceView>>,
 }
@@ -1435,6 +1440,34 @@ unsafe fn set_menu_theme(dark: bool) {
 }
 
 impl App {
+    fn screen_w(&self) -> f32 {
+        (self.mon.right - self.mon.left) as f32
+    }
+
+    /// (scale, spare length) for the chosen dock length
+    fn fit(&self) -> (f32, f32) {
+        let n = body_w_design(self.items.len(), false);
+        let max = self.screen_w() / self.base_ui - 2.0 * MARGIN_X;
+        let w = if self.want_w > 0.0 { self.want_w } else { n };
+        let w = w.max(n * 0.7).min(max);
+        let k = (w / n).clamp(0.5, 1.0);
+        (self.base_ui * k, (w - n * k).max(0.0) / k)
+    }
+
+    unsafe fn resize_to(&mut self, mx: f32) {
+        let half = (mx - self.win_w as f32 / 2.0).abs();
+        let n = body_w_design(self.items.len(), false);
+        let max = self.screen_w() / self.base_ui - 2.0 * MARGIN_X;
+        self.want_w = (2.0 * half / self.base_ui).max(n * 0.7).min(max);
+        self.apply_size();
+    }
+
+    unsafe fn end_resize(&mut self) {
+        self.resizing = false;
+        let _ = std::fs::write(data_dir().join("width.txt"), format!("{}", self.want_w.round()));
+        self.apply_size();
+    }
+
     fn popup_size(&self) -> (f32, f32) {
         if matches!(self.popup, Popup::Apps) { (PANEL_W, PANEL_H) } else { (POPUP_W, POPUP_H) }
     }
@@ -1471,7 +1504,7 @@ impl App {
     }
 
     fn body_x(&self) -> (f32, f32) {
-        let bw = body_w_design(self.items.len(), self.has_div()) * self.ui;
+        let bw = (body_w_design(self.items.len(), self.has_div()) + self.extra) * self.ui;
         ((self.win_w as f32 - bw) / 2.0, bw)
     }
 
@@ -1481,8 +1514,7 @@ impl App {
     }
 
     fn has_div(&self) -> bool {
-        let l = self.left_count();
-        l > 0 && l < self.items.len()
+        false // closed and open apps share one row
     }
 
     /// left edge of every icon slot (no animation offsets)
@@ -1535,9 +1567,10 @@ impl App {
             let lc = self.left_count();
             seps.push(rr([lefts[lc - 1] + ICON * u + 8.0 * u, by + 15.0 * u, line, 34.0 * u]));
         }
+        let gap = self.extra / 4.0;
         let mut sep = |x: &mut f32| {
-            seps.push(rr([*x + 8.0 * u, by + 15.0 * u, line, 34.0 * u]));
-            *x += SEP_W * u;
+            seps.push(rr([*x + (8.0 + gap / 2.0) * u, by + 15.0 * u, line, 34.0 * u]));
+            *x += (SEP_W + gap) * u;
         };
         sep(&mut x);
         let search = rr([x, by + 10.0 * u, SEARCH_W * u, 44.0 * u]);
@@ -1581,6 +1614,10 @@ impl App {
             if inside(&l.popup, x, y) {
                 return None;
             }
+        }
+        let edge = 12.0 * self.ui;
+        if inside(&l.body, x, y) && (x < l.body[0] + edge || x > l.body[0] + l.body[2] - edge) {
+            return Some(Zone::Grip);
         }
         if inside(&[l.search[0], l.search[1], 42.0 * self.ui, l.search[3]], x, y) {
             return Some(Zone::MLogo);
@@ -1707,7 +1744,7 @@ impl App {
 
         // slide in / out
         let mouse_in = self.mx > -500.0;
-        let want_hide = !self.shot && self.autohide && !mouse_in && !self.menu_open && !self.dragging && !self.search_active && matches!(self.popup, Popup::None) && now >= self.hide_at;
+        let want_hide = !self.resizing && !self.shot && self.autohide && !mouse_in && !self.menu_open && !self.dragging && !self.search_active && matches!(self.popup, Popup::None) && now >= self.hide_at;
         let target = if want_hide { 1.0 } else { 0.0 };
         let mut anim = self.update_scales(dt);
         let d = target - self.slide;
@@ -1813,6 +1850,10 @@ impl App {
         }
         // show-desktop strip: faint edge line, filled on hover
         pill(&mut cb, l.desk, 4.0 * u, if hv == Some(Zone::Desk) { 0.22 } else { 0.05 }, 0.18);
+        for gx in [l.body[0] + 5.0 * u, l.body[0] + l.body[2] - 8.0 * u] {
+            let a = if hv == Some(Zone::Grip) || self.resizing { 0.8 } else { 0.22 };
+            pill(&mut cb, rr([gx, l.body[1] + 22.0 * u, 3.0 * u, 20.0 * u]), 1.5 * u, a, 0.0);
+        }
         for s in l.seps.iter() {
             pill(&mut cb, *s, 0.0, 0.22, 0.0);
         }
@@ -2375,9 +2416,16 @@ impl App {
     }
 
     unsafe fn apply_size(&mut self) {
-        let w = win_w_px(self.items.len(), self.has_div(), self.ui);
+        let (ui, extra) = self.fit();
+        self.extra = extra;
+        if (ui - self.ui).abs() > 0.001 {
+            self.ui = ui;
+            self.build_static();
+            self.build_popup();
+        }
         let extra = if matches!(self.popup, Popup::None) { 0.0 } else { self.popup_size().1 + POPUP_GAP };
-        let h = ((WIN_H + extra) * self.ui).round() as i32;
+        let h = ((WIN_H + extra) * if self.resizing { self.base_ui } else { self.ui }).round() as i32;
+        let w = if self.resizing { self.screen_w() as i32 } else { ((body_w_design(self.items.len(), false) + self.extra + 2.0 * MARGIN_X) * self.ui).round() as i32 };
         if w != self.win_w || h != self.win_h {
             self.win_w = w;
             self.win_h = h;
@@ -2502,7 +2550,7 @@ impl App {
             self.end_search(false);
         }
         match z {
-            Zone::MLogo | Zone::Tile(_) => {} // handled above
+            Zone::MLogo | Zone::Tile(_) | Zone::Grip => {} // handled above
             Zone::PopupBtn(i) => self.popup_click(i),
             Zone::App(i) => {
                 if let Some(it) = self.items.get(i) {
@@ -2594,9 +2642,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     // NOTE: always use (*p) in short statements; the popup menu runs a nested message loop.
     match msg {
+        WM_SETCURSOR => {
+            if (*p).resizing || (*p).hover == Some(Zone::Grip) {
+                if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                    SetCursor(c);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_MOUSEMOVE => {
             (*p).mx = lo(lp);
             (*p).my = hi(lp);
+            if (*p).resizing {
+                (*p).resize_to(lo(lp));
+                (*p).dirty = true;
+                (*p).wake();
+                return LRESULT(0);
+            }
             if (*p).drag_item.is_some() && !(*p).dragging {
                 let (sx, sy) = (*p).press_xy;
                 let d = ((lo(lp) - sx).powi(2) + (hi(lp) - sy).powi(2)).sqrt();
@@ -2635,6 +2698,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let z = (*p).zone_at(lo(lp), hi(lp));
             (*p).press = z;
             (*p).press_xy = (lo(lp), hi(lp));
+            if z == Some(Zone::Grip) {
+                (*p).end_search(false);
+                (*p).resizing = true;
+                (*p).apply_size();
+            }
             if let Some(Zone::App(i)) = z {
                 (*p).drag_item = Some(i);
             }
@@ -2642,6 +2710,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if (*p).resizing {
+                (*p).end_resize();
+                (*p).press = None;
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
             let was_drag = (*p).dragging;
             let _ = ReleaseCapture();
             if was_drag {
@@ -2716,6 +2790,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            if (*p).resizing {
+                (*p).end_resize();
+            }
             if (*p).dragging {
                 (*p).drop_drag();
             }
@@ -3016,6 +3093,10 @@ unsafe fn run() -> Result<()> {
         qs_key: String::new(),
         apps: Vec::new(),
         shot: false,
+        base_ui: ui,
+        want_w: std::fs::read_to_string(data_dir().join("width.txt")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0.0),
+        extra: 0.0,
+        resizing: false,
         scroll: 0,
         tiles: Vec::new(),
     });
