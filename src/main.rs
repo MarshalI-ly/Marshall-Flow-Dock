@@ -76,6 +76,9 @@ const CLOCK_W: f32 = 90.0;
 const QS_W: f32 = 130.0;
 const BELL_W: f32 = 40.0;
 const DESK_W: f32 = 20.0;
+const TRAY_W: f32 = 28.0; // the little ^ button for background apps
+const TRAY_COLS: usize = 5;
+const TRAY_PW: f32 = 14.0 * 2.0 + TRAY_COLS as f32 * 74.0;
 
 const POPUP_W: f32 = 330.0;
 const POPUP_H: f32 = 128.0;
@@ -131,7 +134,7 @@ fn body_w_design(n: usize, div: bool) -> f32 {
     if div {
         apps += SEP_W - GAP;
     }
-    2.0 * PAD + apps + 4.0 * SEP_W + SEARCH_W + MEDIA_W + CLOCK_W + QS_W + BELL_W + DESK_W
+    2.0 * PAD + apps + 4.0 * SEP_W + SEARCH_W + MEDIA_W + CLOCK_W + TRAY_W + QS_W + BELL_W + DESK_W
 }
 
 fn win_w_px(n: usize, div: bool, ui: f32) -> i32 {
@@ -1126,6 +1129,7 @@ enum Popup {
     Sound,
     Menu,
     Launcher,
+    Tray,
 }
 
 enum UpResult {
@@ -1137,7 +1141,7 @@ enum UpResult {
 
 fn popup_labels(p: &Popup) -> Vec<&'static str> {
     match p {
-        Popup::None | Popup::Downloading | Popup::Apps | Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Launcher => vec![],
+        Popup::None | Popup::Downloading | Popup::Apps | Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Launcher | Popup::Tray => vec![],
         Popup::Checking => vec!["Cancel"],
         Popup::UpToDate(_) | Popup::Message(..) => vec!["OK"],
         Popup::Available { .. } => vec!["Restart and update", "Cancel"],
@@ -1147,7 +1151,7 @@ fn popup_labels(p: &Popup) -> Vec<&'static str> {
 fn popup_text(p: &Popup) -> (String, String) {
     let cur = env!("CARGO_PKG_VERSION");
     match p {
-        Popup::None | Popup::Apps | Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Launcher => (String::new(), String::new()),
+        Popup::None | Popup::Apps | Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Launcher | Popup::Tray => (String::new(), String::new()),
         Popup::Checking => ("Checking for updates\u{2026}".into(), "Contacting GitHub.".into()),
         Popup::UpToDate(v) => ("Marshall Flow is up to date".into(), format!("You are on version {v}.")),
         Popup::Available { tag, .. } => ("Update available".into(), format!("{tag} is ready (you have v{cur}). Restart to install it.")),
@@ -1335,6 +1339,7 @@ enum Zone {
     Qs,
     Bell,
     Desk,
+    Tray,
 }
 
 #[derive(Default)]
@@ -1346,6 +1351,7 @@ struct Tex {
     qs: Option<ID3D11ShaderResourceView>,
     bell: Option<ID3D11ShaderResourceView>,
     popup: Option<ID3D11ShaderResourceView>,
+    tray: Option<ID3D11ShaderResourceView>,
 }
 
 struct Lay {
@@ -1362,6 +1368,7 @@ struct Lay {
     qs: [f32; 4],
     bell: [f32; 4],
     desk: [f32; 4],
+    tray: [f32; 4],
     popup: [f32; 4],
     pbtn: Vec<[f32; 4]>,
 }
@@ -1453,6 +1460,9 @@ struct App {
     resizing: bool,
     scroll: usize,
     tiles: Vec<Option<ID3D11ShaderResourceView>>,
+    tray_apps: Vec<(String, String)>, // background programs: (name, exe path)
+    tray_icons: Vec<Option<ID3D11ShaderResourceView>>,
+    tray_rx: Option<Receiver<Vec<(String, String)>>>,
 }
 
 unsafe fn launch_or_focus(it: &Item) {
@@ -1535,6 +1545,7 @@ impl App {
         match p {
             Popup::Sound => self.vol = volume(),
             Popup::Wifi => self.wifi_scan(None),
+            Popup::Tray => self.tray_scan_start(),
             _ => {}
         }
         self.set_popup(p);
@@ -1580,6 +1591,7 @@ impl App {
             Popup::Menu => (0..self.menu_items().len()).map(|i| [8.0, 8.0 + i as f32 * 32.0, MENU_W - 16.0, 30.0]).collect(),
             Popup::Sound => vec![[14.0, 50.0, 42.0, 38.0], [68.0, 54.0, 244.0, 30.0], wide_btn],
             Popup::Wifi => (0..self.nets.len()).map(|i| [12.0, 46.0 + i as f32 * 38.0, POPUP_W - 24.0, 34.0]).chain([wide_btn]).collect(),
+            Popup::Tray => (0..self.tray_apps.len()).map(|i| [14.0 + (i % TRAY_COLS) as f32 * 74.0, 44.0 + (i / TRAY_COLS) as f32 * 80.0, 74.0, 78.0]).collect(),
             _ => popup_btn_design(&popup_labels(&self.popup)),
         }
     }
@@ -1596,6 +1608,7 @@ impl App {
             Popup::Sound => (POPUP_W, 148.0),
             Popup::Menu => (MENU_W, 16.0 + self.menu_items().len() as f32 * 32.0),
             Popup::Wifi => (POPUP_W, 102.0 + self.nets.len().max(1) as f32 * 38.0),
+            Popup::Tray => (TRAY_PW, if self.tray_apps.is_empty() { 96.0 } else { 54.0 + self.tray_apps.len().div_ceil(TRAY_COLS) as f32 * 80.0 }),
             _ => (POPUP_W, POPUP_H),
         }
     }
@@ -1706,6 +1719,8 @@ impl App {
         let clock = rr([x, by + 4.0 * u, CLOCK_W * u, 56.0 * u]);
         x += CLOCK_W * u;
         sep(&mut x);
+        let tray = rr([x, by + 10.0 * u, TRAY_W * u, 44.0 * u]);
+        x += TRAY_W * u;
         let qs = rr([x, by + 10.0 * u, QS_W * u, 44.0 * u]);
         x += QS_W * u;
         let bell = rr([x, by + 10.0 * u, BELL_W * u, 44.0 * u]);
@@ -1717,6 +1732,7 @@ impl App {
             Popup::Wifi => qs[0] + qs[2] * 0.5 / self.qs_n as f32,
             Popup::Sound => qs[0] + qs[2] * 1.5 / self.qs_n as f32,
             Popup::Menu => self.menu_x,
+            Popup::Tray => tray[0] + tray[2] / 2.0,
             _ => search[0] + search[2] / 2.0,
         };
         // clamp() panics when min > max (happens when the window is the tiny locked button), so keep min <= max
@@ -1728,7 +1744,7 @@ impl App {
             .iter()
             .map(|r| rr([popup[0] + r[0] * u, popup[1] + r[1] * u, r[2] * u, r[3] * u]))
             .collect();
-        Lay { body, apps, bars, seps, search, media, prev, play, next, clock, qs, bell, desk, popup, pbtn }
+        Lay { body, apps, bars, seps, search, media, prev, play, next, clock, qs, bell, desk, tray, popup, pbtn }
     }
 
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
@@ -1770,6 +1786,9 @@ impl App {
         }
         if inside(&l.clock, x, y) {
             return Some(Zone::Clock);
+        }
+        if inside(&l.tray, x, y) {
+            return Some(Zone::Tray);
         }
         if inside(&l.qs, x, y) {
             return Some(Zone::Qs);
@@ -1870,8 +1889,16 @@ impl App {
                 self.apply_size();
             }
         }
+        if let Some(found) = self.tray_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.tray_apps = found;
+            self.tray_rx = None;
+            if matches!(self.popup, Popup::Tray) {
+                self.build_popup();
+                self.apply_size();
+            }
+        }
         // a click anywhere outside closes the wifi / sound panel
-        let fly = matches!(self.popup, Popup::Wifi | Popup::Sound | Popup::Menu);
+        let fly = matches!(self.popup, Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Tray);
         if fly && GetAsyncKeyState(1) as u16 & 0x8001 != 0 && self.mx < -500.0 && !self.sliding {
             self.set_popup(Popup::None);
         }
@@ -2060,6 +2087,9 @@ impl App {
         if hv == Some(Zone::Bell) {
             pill(&mut cb, l.bell, 14.0 * u, 0.12, 0.0);
         }
+        if hv == Some(Zone::Tray) || matches!(self.popup, Popup::Tray) {
+            pill(&mut cb, l.tray, 12.0 * u, 0.14, 0.0);
+        }
         for (z, r) in [(Zone::Prev, l.prev), (Zone::Play, l.play), (Zone::Next, l.next)] {
             if hv == Some(z) {
                 pill(&mut cb, r, 12.0 * u, 0.18, 0.0);
@@ -2093,6 +2123,7 @@ impl App {
         quad(&mut cb, &self.tex.clock, l.clock);
         quad(&mut cb, &self.tex.qs, l.qs);
         quad(&mut cb, &self.tex.bell, l.bell);
+        quad(&mut cb, &self.tex.tray, l.tray);
         let dragged = if self.dragging { self.drag_item } else { None };
         for (i, (it, r)) in self.items.iter().zip(l.apps.iter()).enumerate() {
             if dragged != Some(i) {
@@ -2147,6 +2178,7 @@ impl App {
                         pill(&mut cb, *r, 14.0 * u, a, 0.0);
                     }
                     Popup::Menu => pill(&mut cb, *r, 10.0 * u, if hov { 0.2 } else { 0.0 }, 0.0),
+                    Popup::Tray => pill(&mut cb, *r, 12.0 * u, if hov { 0.2 } else { 0.0 }, 0.0),
                     Popup::Wifi | Popup::Sound => pill(&mut cb, *r, 16.0 * u, plain, 0.22),
                     _ => pill(&mut cb, *r, 17.0 * u, if i == 0 { plain + 0.12 } else { plain }, 0.22),
                 }
@@ -2156,6 +2188,13 @@ impl App {
             }
             ctx.PSSetShader(&g.ps_icon, None);
             quad(&mut cb, &self.tex.popup, l.popup);
+            if matches!(self.popup, Popup::Tray) {
+                for (i, srv) in self.tray_icons.iter().enumerate() {
+                    if let Some(r) = l.pbtn.get(i) {
+                        quad(&mut cb, srv, rr([r[0] + (r[2] - 32.0 * u) / 2.0, r[1] + 10.0 * u, 32.0 * u, 32.0 * u]));
+                    }
+                }
+            }
             if matches!(self.popup, Popup::Apps) {
                 for (i, srv) in self.tiles.iter().enumerate() {
                     let r = self.tile_rect(l.popup, i);
@@ -2189,6 +2228,12 @@ impl App {
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         };
         self.tex.bell = text_tex(&dev, s(BELL_W), s(44.0), &f);
+        let ft = |hdc: HDC| {
+            dt(hdc, "\u{E70E}", w!("Segoe Fluent Icons"), s(14.0), 400, 255,
+               RECT { left: 0, top: 0, right: s(TRAY_W), bottom: s(44.0) },
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        };
+        self.tex.tray = text_tex(&dev, s(TRAY_W), s(44.0), &ft);
         self.build_qs();
         self.build_clock();
         self.build_media();
@@ -2363,6 +2408,35 @@ impl App {
             self.tex.popup = text_tex(&self.gfx.dev, s(POPUP_W), s(h), &f);
             return;
         }
+        if matches!(self.popup, Popup::Tray) {
+            let apps = self.tray_apps.clone();
+            let busy = self.tray_rx.is_some();
+            let mut icons = Vec::new();
+            for (_, path) in &apps {
+                icons.push(self.icon_for(path));
+            }
+            self.tray_icons = icons;
+            let h = self.popup_size().1;
+            let f = |hdc: HDC| {
+                dt(hdc, "Background apps", w!("Segoe UI"), s(18.0), 600, 255,
+                   RECT { left: s(20.0), top: s(10.0), right: s(TRAY_PW - 20.0), bottom: s(38.0) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                if apps.is_empty() {
+                    let t = if busy { "Looking\u{2026}" } else { "No background apps found." };
+                    dt(hdc, t, w!("Segoe UI"), s(13.0), 400, 200,
+                       RECT { left: s(20.0), top: s(46.0), right: s(TRAY_PW - 20.0), bottom: s(80.0) },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+                for (i, (name, _)) in apps.iter().enumerate() {
+                    let (x, y) = (14.0 + (i % TRAY_COLS) as f32 * 74.0, 44.0 + (i / TRAY_COLS) as f32 * 80.0);
+                    dt(hdc, name, w!("Segoe UI"), s(11.0), 400, 235,
+                       RECT { left: s(x + 2.0), top: s(y + 50.0), right: s(x + 72.0), bottom: s(y + 78.0) },
+                       DT_CENTER | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+            };
+            self.tex.popup = text_tex(&self.gfx.dev, s(TRAY_PW), s(h), &f);
+            return;
+        }
         if matches!(self.popup, Popup::Launcher) {
             self.launcher_textures();
             return;
@@ -2514,6 +2588,13 @@ impl App {
                 } else {
                     self.set_popup(Popup::None);
                     open_path("ms-settings:network-wifi");
+                }
+            }
+            Popup::Tray => {
+                let app = self.tray_apps.get(i).cloned();
+                self.set_popup(Popup::None);
+                if let Some((_, path)) = app {
+                    open_path(&path);
                 }
             }
             Popup::Available { url, .. } if i == 0 => self.start_download(url),
@@ -3020,7 +3101,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.popup, Popup::Wifi | Popup::Sound | Popup::Menu) && !matches!(z, Zone::PopupBtn(_) | Zone::Qs) {
+        if matches!(self.popup, Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Tray) && !matches!(z, Zone::PopupBtn(_) | Zone::Qs | Zone::Tray) {
             self.set_popup(Popup::None);
         }
         if self.search_active && z != Zone::Search {
@@ -3035,6 +3116,7 @@ impl App {
                 }
             }
             Zone::Search => self.begin_search(),
+            Zone::Tray => self.flyout(Popup::Tray),
             Zone::Clock | Zone::Bell => press_win(Some(b'N')), // notification center + calendar
             Zone::Qs => {
                 let qs = self.layout().qs;
@@ -3244,6 +3326,43 @@ fn hidden_cmd(exe: &str, args: &[&str]) -> std::process::Command {
     c
 }
 
+fn pid_exe(pid: u32) -> Option<String> {
+    unsafe {
+        let ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(ph, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(ph);
+        r.ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// programs running in your session that have no window (the kind that live in the tray): (name, exe path)
+fn tray_scan() -> Vec<(String, String)> {
+    let out = hidden_cmd("tasklist.exe", &["/fo", "csv", "/nh", "/fi", "SESSIONNAME eq Console"]).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let windowed: HashSet<String> = unsafe { enum_running() }.into_iter().map(|(p, _)| p.to_lowercase()).collect();
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
+    let skip = ["marshallflow", "helper", "crashpad", "updater", "broker", "webview", "renderer", "runtimebroker", "conhost", "cmd.exe"];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut v: Vec<(String, String)> = Vec::new();
+    for l in text.lines() {
+        let mut parts = l.split('"');
+        let pid = parts.nth(3).and_then(|p| p.parse::<u32>().ok());
+        let Some(path) = pid.and_then(pid_exe) else { continue };
+        let low = path.to_lowercase();
+        if low.starts_with(&root) || windowed.contains(&low) || skip.iter().any(|k| low.contains(k)) || !seen.insert(low) {
+            continue;
+        }
+        let name = Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        v.push((name, path));
+    }
+    v.sort_by_key(|a| a.0.to_lowercase());
+    v.truncate(30);
+    v
+}
+
 /// names of the programs running in your session
 fn process_names() -> Vec<String> {
     let out = hidden_cmd("tasklist.exe", &["/fo", "csv", "/nh", "/fi", "SESSIONNAME eq Console"]).output();
@@ -3325,6 +3444,14 @@ fn web_url(q: &str) -> String {
 }
 
 impl App {
+    fn tray_scan_start(&mut self) {
+        let (tx, rx) = channel();
+        self.tray_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(tray_scan());
+        });
+    }
+
     unsafe fn toggle_launcher(&mut self) {
         if self.lmode {
             self.end_search(true);
@@ -3682,7 +3809,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             let z = (*p).zone_at(lo(lp), hi(lp));
             (*p).press = z;
-            if z.is_none() && matches!((*p).popup, Popup::Wifi | Popup::Sound | Popup::Menu) && !inside(&(*p).layout().popup, lo(lp), hi(lp)) {
+            if z.is_none() && matches!((*p).popup, Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Tray) && !inside(&(*p).layout().popup, lo(lp), hi(lp)) {
                 (*p).set_popup(Popup::None);
             }
             (*p).press_xy = (lo(lp), hi(lp));
@@ -4121,6 +4248,9 @@ unsafe fn run() -> Result<()> {
         resizing: false,
         scroll: 0,
         tiles: Vec::new(),
+        tray_apps: Vec::new(),
+        tray_icons: Vec::new(),
+        tray_rx: None,
     });
     if !excluded {
         app.gfx.dup = None; // can't hide ourselves from capture -> fall back to the built-in backdrop
