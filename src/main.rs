@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_UNICODE, VIRTUAL_KEY};
@@ -58,6 +58,14 @@ const WIN_H: f32 = BODY_H + MARGIN_BOTTOM + HEAD;
 const MAX_SCALE: f32 = 1.2;
 const SIGMA: f32 = 50.0;
 const MAX_ITEMS: usize = 96;
+const PUCK: f32 = 48.0;
+const WM_ALTSPACE: u32 = WM_APP + 2;
+const LW: f32 = 620.0;
+const LHEAD: f32 = 66.0;
+const LROW: f32 = 58.0;
+const LROWS: usize = 5;
+const LH: f32 = LHEAD + LROWS as f32 * LROW + 12.0;
+const MENU_W: f32 = 250.0;
 const WM_WINKEY: u32 = WM_APP + 1;
 const RADIUS: f32 = 28.0;
 
@@ -1116,6 +1124,8 @@ enum Popup {
     Apps,
     Wifi,
     Sound,
+    Menu,
+    Launcher,
 }
 
 enum UpResult {
@@ -1127,7 +1137,7 @@ enum UpResult {
 
 fn popup_labels(p: &Popup) -> Vec<&'static str> {
     match p {
-        Popup::None | Popup::Downloading | Popup::Apps | Popup::Wifi | Popup::Sound => vec![],
+        Popup::None | Popup::Downloading | Popup::Apps | Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Launcher => vec![],
         Popup::Checking => vec!["Cancel"],
         Popup::UpToDate(_) | Popup::Message(..) => vec!["OK"],
         Popup::Available { .. } => vec!["Restart and update", "Cancel"],
@@ -1137,7 +1147,7 @@ fn popup_labels(p: &Popup) -> Vec<&'static str> {
 fn popup_text(p: &Popup) -> (String, String) {
     let cur = env!("CARGO_PKG_VERSION");
     match p {
-        Popup::None | Popup::Apps | Popup::Wifi | Popup::Sound => (String::new(), String::new()),
+        Popup::None | Popup::Apps | Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Launcher => (String::new(), String::new()),
         Popup::Checking => ("Checking for updates\u{2026}".into(), "Contacting GitHub.".into()),
         Popup::UpToDate(v) => ("Marshall Flow is up to date".into(), format!("You are on version {v}.")),
         Popup::Available { tag, .. } => ("Update available".into(), format!("{tag} is ready (you have v{cur}). Restart to install it.")),
@@ -1427,6 +1437,19 @@ struct App {
     nets: Vec<Net>,
     wifi_rx: Option<Receiver<Vec<Net>>>,
     seen: Option<HashSet<isize>>,
+    locked: bool,
+    puck: bool, // locked: the window is just the small floating button
+    puck_pos: (i32, i32),
+    puck_grab: Option<(i32, i32, (i32, i32))>,
+    puck_moved: bool,
+    menu_x: f32,
+    lmode: bool, // the window is currently the Alt+Space panel
+    hits: Vec<Hit>,
+    hit_icons: Vec<Option<ID3D11ShaderResourceView>>,
+    sel: usize,
+    top: usize,
+    procs: Option<Vec<String>>,
+    menu_target: Option<String>,
     resizing: bool,
     scroll: usize,
     tiles: Vec<Option<ID3D11ShaderResourceView>>,
@@ -1453,20 +1476,6 @@ unsafe fn launch_or_focus(it: &Item) {
     }
     let wp = wide(&it.path);
     ShellExecuteW(None, w!("open"), PCWSTR(wp.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-}
-
-/// Win11 context menus follow dark/light only through these two undocumented uxtheme exports.
-unsafe fn set_menu_theme(dark: bool) {
-    if let Ok(h) = LoadLibraryW(w!("uxtheme.dll")) {
-        if let Some(f) = GetProcAddress(h, PCSTR(135usize as *const u8)) {
-            let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-            f(if dark { 2 } else { 3 });
-        }
-        if let Some(f) = GetProcAddress(h, PCSTR(136usize as *const u8)) {
-            let f: extern "system" fn() = std::mem::transmute(f);
-            f();
-        }
-    }
 }
 
 impl App {
@@ -1568,6 +1577,7 @@ impl App {
         let h = self.popup_size().1;
         let wide_btn = [18.0, h - 46.0, POPUP_W - 36.0, 32.0];
         match self.popup {
+            Popup::Menu => (0..self.menu_items().len()).map(|i| [8.0, 8.0 + i as f32 * 32.0, MENU_W - 16.0, 30.0]).collect(),
             Popup::Sound => vec![[14.0, 50.0, 42.0, 38.0], [68.0, 54.0, 244.0, 30.0], wide_btn],
             Popup::Wifi => (0..self.nets.len()).map(|i| [12.0, 46.0 + i as f32 * 38.0, POPUP_W - 24.0, 34.0]).chain([wide_btn]).collect(),
             _ => popup_btn_design(&popup_labels(&self.popup)),
@@ -1584,6 +1594,7 @@ impl App {
         match self.popup {
             Popup::Apps => (PANEL_W, PANEL_H),
             Popup::Sound => (POPUP_W, 148.0),
+            Popup::Menu => (MENU_W, 16.0 + self.menu_items().len() as f32 * 32.0),
             Popup::Wifi => (POPUP_W, 102.0 + self.nets.len().max(1) as f32 * 38.0),
             _ => (POPUP_W, POPUP_H),
         }
@@ -1705,6 +1716,7 @@ impl App {
         let anchor = match self.popup {
             Popup::Wifi => qs[0] + qs[2] * 0.5 / self.qs_n as f32,
             Popup::Sound => qs[0] + qs[2] * 1.5 / self.qs_n as f32,
+            Popup::Menu => self.menu_x,
             _ => search[0] + search[2] / 2.0,
         };
         let px = (anchor - pw / 2.0).clamp(MARGIN_X * u / 2.0, (self.win_w as f32 - pw - MARGIN_X * u / 2.0).max(0.0));
@@ -1856,7 +1868,7 @@ impl App {
             }
         }
         // a click anywhere outside closes the wifi / sound panel
-        let fly = matches!(self.popup, Popup::Wifi | Popup::Sound);
+        let fly = matches!(self.popup, Popup::Wifi | Popup::Sound | Popup::Menu);
         if fly && GetAsyncKeyState(1) as u16 & 0x8001 != 0 && self.mx < -500.0 && !self.sliding {
             self.set_popup(Popup::None);
         }
@@ -1870,6 +1882,17 @@ impl App {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
+
+        if self.puck || self.lmode {
+            let (ox, oy) = (self.win_x() - self.mon.left, self.win_y() - self.mon.top);
+            let bd = self.gfx.poll_backdrop(ox, oy);
+            if bd || self.dirty {
+                self.dirty = false;
+                self.render();
+            }
+            self.set_interval(if bd || self.puck_grab.is_some() { 16 } else if self.lmode { 33 } else { 100 });
+            return;
+        }
 
         // slide in / out
         let mouse_in = self.mx > -500.0;
@@ -1914,9 +1937,21 @@ impl App {
     }
 
     fn win_x(&self) -> i32 {
+        if self.lmode {
+            return self.mon.left + ((self.mon.right - self.mon.left) - self.win_w) / 2;
+        }
+        if self.puck {
+            return self.puck_pos.0;
+        }
         self.mon.left + ((self.mon.right - self.mon.left) - self.win_w) / 2
     }
     fn win_y(&self) -> i32 {
+        if self.lmode {
+            return self.mon.top + (self.mon.bottom - self.mon.top) / 5;
+        }
+        if self.puck {
+            return self.puck_pos.1;
+        }
         self.mon.bottom - self.win_h
     }
 
@@ -1946,14 +1981,64 @@ impl App {
         let mut cb = CB {
             rect: [0.0, 0.0, w, h],
             win: [w, h, 0.0, 0.0],
-            body: l.body,
-            opts: [RADIUS * u, if self.light { 1.0 } else { 0.0 }, if g.has_bd { 1.0 } else { 0.0 }, mouse],
+            body: if self.puck || self.lmode { [0.0, 0.0, w, h] } else { l.body },
+            opts: [if self.lmode { 22.0 * u } else if self.puck { w / 2.0 } else { RADIUS * u }, if self.light { 1.0 } else { 0.0 }, if g.has_bd { 1.0 } else { 0.0 }, mouse],
         };
         // glass
         g.set_cb(&cb);
         ctx.PSSetShader(&g.ps_glass, None);
         ctx.PSSetShaderResources(0, Some(&[g.backdrop_srv.clone()]));
         ctx.Draw(4, 0);
+
+        if self.lmode {
+            ctx.PSSetShader(&g.ps_pill, None);
+            let mut bar = |r: [f32; 4], radius: f32, fill: f32| {
+                cb.rect = rr(r);
+                cb.opts = [radius, fill, 0.0, 0.0];
+                g.set_cb(&cb);
+                ctx.Draw(4, 0);
+            };
+            bar([18.0 * u, LHEAD * u - 2.0, w - 36.0 * u, u.max(1.0)], 0.0, 0.22);
+            if !self.hits.is_empty() {
+                let y = LHEAD + 4.0 + (self.sel - self.top) as f32 * LROW;
+                bar([8.0 * u, y * u, w - 16.0 * u, (LROW - 2.0) * u], 12.0 * u, 0.16);
+            }
+            for i in 0..self.hit_icons.len() {
+                bar([(LW - 68.0) * u, (LHEAD + 4.0 + i as f32 * LROW + 18.0) * u, 50.0 * u, 22.0 * u], 6.0 * u, 0.1);
+            }
+            if self.caret_on {
+                bar([22.0 * u + self.caret_x, 20.0 * u, u.max(1.0), 26.0 * u], 0.0, 0.95);
+            }
+            ctx.PSSetShader(&g.ps_icon, None);
+            let mut quad = |s: &ID3D11ShaderResourceView, r: [f32; 4]| {
+                cb.rect = rr(r);
+                g.set_cb(&cb);
+                ctx.PSSetShaderResources(0, Some(&[Some(s.clone())]));
+                ctx.Draw(4, 0);
+            };
+            if let Some(t) = &self.tex.popup {
+                quad(t, [0.0, 0.0, w, h]);
+            }
+            for (i, icon) in self.hit_icons.iter().enumerate() {
+                if let Some(s) = icon {
+                    quad(s, [22.0 * u, (LHEAD + 4.0 + i as f32 * LROW + 13.0) * u, 32.0 * u, 32.0 * u]);
+                }
+            }
+            let _ = g.sc.Present(1, DXGI_PRESENT(0));
+            return;
+        }
+        if self.puck {
+            if let Some(m) = &self.tex.m {
+                let ms = (26.0 * u).round();
+                cb.rect = rr([(w - ms) / 2.0, (h - ms) / 2.0, ms, ms]);
+                g.set_cb(&cb);
+                ctx.PSSetShader(&g.ps_icon, None);
+                ctx.PSSetShaderResources(0, Some(&[Some(m.clone())]));
+                ctx.Draw(4, 0);
+            }
+            let _ = g.sc.Present(1, DXGI_PRESENT(0));
+            return;
+        }
 
         // pills, separators, hover highlights
         ctx.PSSetShader(&g.ps_pill, None);
@@ -2058,6 +2143,7 @@ impl App {
                         let a = if self.nets[i].2 { 0.24 } else if hov { 0.16 } else { 0.0 };
                         pill(&mut cb, *r, 14.0 * u, a, 0.0);
                     }
+                    Popup::Menu => pill(&mut cb, *r, 10.0 * u, if hov { 0.2 } else { 0.0 }, 0.0),
                     Popup::Wifi | Popup::Sound => pill(&mut cb, *r, 16.0 * u, plain, 0.22),
                     _ => pill(&mut cb, *r, 17.0 * u, if i == 0 { plain + 0.12 } else { plain }, 0.22),
                 }
@@ -2166,7 +2252,7 @@ impl App {
         }
         self.search_active = false;
         self.query.clear();
-        if matches!(self.popup, Popup::Apps) {
+        if matches!(self.popup, Popup::Apps | Popup::Launcher) {
             self.set_popup(Popup::None);
         }
         let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
@@ -2180,6 +2266,10 @@ impl App {
     }
 
     unsafe fn submit_search(&mut self) {
+        if self.lmode {
+            self.launcher_run(self.sel);
+            return;
+        }
         let text = String::from_utf16_lossy(&self.query).trim().to_string();
         if text.is_empty() {
             self.end_search(true);
@@ -2268,6 +2358,26 @@ impl App {
                 text(if sound { "Sound settings" } else { "Wi-Fi settings" }, ui_font, 14.0, [18.0, h - 46.0, POPUP_W - 36.0, 32.0], DT_CENTER);
             };
             self.tex.popup = text_tex(&self.gfx.dev, s(POPUP_W), s(h), &f);
+            return;
+        }
+        if matches!(self.popup, Popup::Launcher) {
+            self.launcher_textures();
+            return;
+        }
+        if matches!(self.popup, Popup::Menu) {
+            let (items, h) = (self.menu_items(), self.popup_size().1);
+            let f = |hdc: HDC| {
+                for (i, (label, _, on)) in items.iter().enumerate() {
+                    let y = 8.0 + i as f32 * 32.0;
+                    if *on {
+                        dt(hdc, "\u{E73E}", w!("Segoe Fluent Icons"), s(13.0), 400, 255, RECT { left: s(14.0), top: s(y), right: s(38.0), bottom: s(y + 30.0) },
+                           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    }
+                    dt(hdc, label, w!("Segoe UI"), s(14.0), 400, 255, RECT { left: s(46.0), top: s(y), right: s(MENU_W - 14.0), bottom: s(y + 30.0) },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+            };
+            self.tex.popup = text_tex(&self.gfx.dev, s(MENU_W), s(h), &f);
             return;
         }
         let (title, msg) = popup_text(&self.popup);
@@ -2369,6 +2479,14 @@ impl App {
     unsafe fn popup_click(&mut self, i: usize) {
         match self.popup.clone() {
             Popup::Sound | Popup::Wifi if i == usize::MAX => self.set_popup(Popup::None),
+            Popup::Menu => {
+                let item = self.menu_items().get(i).copied();
+                let target = self.menu_target.as_ref().and_then(|t| self.items.iter().position(|it| &it.path == t));
+                self.set_popup(Popup::None);
+                if let Some((_, cmd, _)) = item {
+                    self.on_command(cmd, target);
+                }
+            }
             Popup::Sound => match i {
                 0 => {
                     if let Some(e) = endpoint() {
@@ -2617,7 +2735,7 @@ impl App {
 
     fn wanted_area(&self) -> RECT {
         let mut wa = self.mon;
-        if !self.autohide {
+        if !self.autohide && !self.locked {
             wa.bottom -= ((BODY_H + MARGIN_BOTTOM) * self.ui).round() as i32; // dock stays visible: keep its space free
         }
         wa
@@ -2651,6 +2769,46 @@ impl App {
         }
     }
 
+    fn clamp_puck(&self, p: (i32, i32), d: i32) -> (i32, i32) {
+        (p.0.clamp(self.mon.left, self.mon.right - d), p.1.clamp(self.mon.top, self.mon.bottom - d))
+    }
+
+    unsafe fn puck_drag(&mut self) {
+        let Some((sx, sy, from)) = self.puck_grab else { return };
+        let mut c = POINT::default();
+        let _ = GetCursorPos(&mut c);
+        let (dx, dy) = (c.x - sx, c.y - sy);
+        if !self.puck_moved && dx.abs() + dy.abs() < (6.0 * self.ui) as i32 {
+            return;
+        }
+        self.puck_moved = true;
+        self.puck_pos = self.clamp_puck((from.0 + dx, from.1 + dy), self.win_w);
+        let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.puck_pos.0, self.puck_pos.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        self.gfx.need_frame = true;
+        self.dirty = true;
+        self.wake();
+    }
+
+    fn menu_items(&self) -> Vec<(&'static str, u32, bool)> {
+        let mut v = Vec::new();
+        if let Some(t) = &self.menu_target {
+            let pinned = self.pinned.iter().any(|p| p.eq_ignore_ascii_case(t));
+            v.push(if pinned { ("Unpin from dock", 1, false) } else { ("Pin to dock", 2, false) });
+        }
+        v.extend([
+            ("Lock dock", 11, self.locked),
+            ("Auto-hide", 5, self.autohide),
+            ("Hide Windows taskbar", 6, self.hide_taskbar),
+            ("Start with Windows", 7, self.autostart),
+            ("Open apps maximized", 10, !data_dir().join("nomax.txt").exists()),
+            ("Screenshot mode", 9, self.shot),
+            ("Check for updates", 8, false),
+            (if self.light { "Dark glass" } else { "Light glass" }, 3, false),
+            ("Quit Marshall Flow", 4, false),
+        ]);
+        v
+    }
+
     unsafe fn apply_size(&mut self) {
         let (ui, dock_w) = self.fit();
         self.dock_w = dock_w;
@@ -2658,6 +2816,71 @@ impl App {
             self.ui = ui;
             self.build_static();
             self.build_popup();
+        }
+        let puck = self.locked && !self.search_active && !self.resizing && matches!(self.popup, Popup::None);
+        if puck != self.puck {
+            self.puck = puck;
+            self.hover = None;
+            self.mx = -1000.0;
+            self.my = -1000.0;
+            self.slide = if puck { 0.0 } else { 1.0 }; // the dock slides back up
+            self.hidden = !puck;
+            for it in self.items.iter_mut() {
+                it.dx = 0.0;
+                it.scale = 1.0;
+            }
+            if puck {
+                self.gfx.ensure_dup();
+            }
+            self.wake();
+        }
+        if matches!(self.popup, Popup::Launcher) {
+            self.lmode = true;
+            self.hidden = false;
+            self.gfx.ensure_dup();
+            let (w, h) = ((LW * self.ui).round() as i32, (LH * self.ui).round() as i32);
+            self.win_w = w;
+            self.win_h = h;
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.win_x(), self.win_y(), w, h, SWP_NOACTIVATE);
+            let _ = self.gfx.resize(w as u32, h as u32);
+            self.gfx.dup = None;
+            self.gfx.ensure_dup();
+            let r = (44.0 * self.ui) as i32;
+            SetWindowRgn(self.hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r), false);
+            self.region_mode = 99;
+            self.dirty = true;
+            self.wake();
+            return;
+        }
+        if self.lmode {
+            self.lmode = false;
+            self.win_w = 0; // force the dock back to its own size and place
+            self.mx = -1000.0;
+            self.my = -1000.0;
+            self.hover = None;
+            for it in self.items.iter_mut() {
+                it.dx = 0.0;
+            }
+            if !puck {
+                self.slide = 1.0;
+                self.hidden = true;
+            }
+        }
+        if puck {
+            let d = (PUCK * self.ui).round() as i32;
+            self.puck_pos = self.clamp_puck(self.puck_pos, d);
+            if self.win_w != d || self.win_h != d {
+                self.win_w = d;
+                self.win_h = d;
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.puck_pos.0, self.puck_pos.1, d, d, SWP_NOACTIVATE);
+                let _ = self.gfx.resize(d as u32, d as u32);
+                self.gfx.dup = None;
+                self.gfx.ensure_dup();
+                SetWindowRgn(self.hwnd, CreateEllipticRgn(0, 0, d + 1, d + 1), false);
+            }
+            self.region_mode = 99;
+            self.dirty = true;
+            return;
         }
         let extra = if matches!(self.popup, Popup::None) { 0.0 } else { self.popup_size().1 + POPUP_GAP };
         let h = ((WIN_H + extra) * if self.resizing { self.base_ui } else { self.ui }).round() as i32;
@@ -2794,7 +3017,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.popup, Popup::Wifi | Popup::Sound) && !matches!(z, Zone::PopupBtn(_) | Zone::Qs) {
+        if matches!(self.popup, Popup::Wifi | Popup::Sound | Popup::Menu) && !matches!(z, Zone::PopupBtn(_) | Zone::Qs) {
             self.set_popup(Popup::None);
         }
         if self.search_active && z != Zone::Search {
@@ -2864,6 +3087,20 @@ impl App {
                 self.apply_taskbar();
             }
             8 => self.start_check(),
+            11 => {
+                self.locked = !self.locked;
+                let flag = data_dir().join("lock.txt");
+                if self.locked {
+                    let _ = std::fs::write(&flag, "");
+                } else {
+                    let _ = std::fs::remove_file(&flag);
+                }
+                self.hide_at = Instant::now() + Duration::from_millis(1500);
+                if self.hide_taskbar {
+                    self.apply_taskbar();
+                }
+                self.apply_size();
+            }
             10 => {
                 let off = data_dir().join("nomax.txt");
                 if std::fs::remove_file(&off).is_err() {
@@ -2896,6 +3133,7 @@ static DOCK: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static COMBO: AtomicBool = AtomicBool::new(false);
+static SPACE_HELD: AtomicBool = AtomicBool::new(false);
 static WIN_KEY: AtomicU32 = AtomicU32::new(0x5B);
 
 unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2904,6 +3142,21 @@ unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         if k.flags.0 & 0x10 == 0 {
             // real key presses only, not ones sent by programs
             let up = matches!(wp.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+            if k.vkCode == 0x20 {
+                if up {
+                    if SPACE_HELD.swap(false, Relaxed) {
+                        return LRESULT(1);
+                    }
+                } else if k.flags.0 & 0x20 != 0 && !PAUSED.load(Relaxed) && GetAsyncKeyState(0x11) >= 0 {
+                    // Alt+Space: ours, so Windows and Flow Launcher never see the Space
+                    if !SPACE_HELD.swap(true, Relaxed) {
+                        keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        let _ = PostMessageW(HWND(DOCK.load(Relaxed) as *mut c_void), WM_ALTSPACE, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(1);
+                }
+            }
             let ext = if k.flags.0 & 0x01 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
             if k.vkCode == 0x5B || k.vkCode == 0x5C {
                 // hold the Windows key back, so Windows never sees a lone tap of it
@@ -2948,6 +3201,303 @@ fn hook_win_key(hwnd: HWND) {
             while GetMessageW(&mut m, None, 0, 0).as_bool() {}
         }
     });
+}
+
+// ---------------------------------------------------------------- Alt+Space launcher
+#[derive(Clone)]
+enum Act {
+    Open(String),
+    Copy(String),
+    Fill(&'static str),
+    Kill(String),
+    Sys(&'static str, &'static [&'static str]),
+}
+
+#[derive(Clone)]
+struct Hit {
+    title: String,
+    sub: String,
+    glyph: &'static str, // used when there is no app icon
+    path: Option<String>,
+    act: Act,
+}
+
+fn hit(title: impl Into<String>, sub: impl Into<String>, glyph: &'static str, act: Act) -> Hit {
+    Hit { title: title.into(), sub: sub.into(), glyph, path: None, act }
+}
+
+const SETTINGS: [(&str, &str); 14] = [
+    ("Settings", ""), ("Display", "display"), ("Sound", "sound"), ("Wi-Fi", "network-wifi"), ("Bluetooth", "bluetooth"),
+    ("Installed apps", "appsfeatures"), ("Startup apps", "startupapps"), ("Windows Update", "windowsupdate"), ("Storage", "storagesense"),
+    ("Power and sleep", "powersleep"), ("Mouse", "mousetouchpad"), ("Background", "personalization-background"),
+    ("Taskbar", "taskbar"), ("Notifications", "notifications"),
+];
+
+fn hidden_cmd(exe: &str, args: &[&str]) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let mut c = std::process::Command::new(format!("{root}\\System32\\{exe}"));
+    c.args(args).creation_flags(0x0800_0000);
+    c
+}
+
+/// names of the programs running in your session
+fn process_names() -> Vec<String> {
+    let out = hidden_cmd("tasklist.exe", &["/fo", "csv", "/nh", "/fi", "SESSIONNAME eq Console"]).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let keep_alive = ["explorer.exe", "dwm.exe", "csrss.exe", "winlogon.exe", "marshallflow.exe", "tasklist.exe"];
+    let mut v: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.split('"').nth(1))
+        .filter(|n| !keep_alive.iter().any(|k| n.eq_ignore_ascii_case(k)))
+        .map(String::from)
+        .collect();
+    v.sort_by_key(|n| n.to_lowercase());
+    v.dedup();
+    v
+}
+
+/// + - * / % ^ and brackets
+fn calc(text: &str) -> Option<f64> {
+    fn eat(s: &mut &[u8], c: u8) -> bool {
+        if s.first() == Some(&c) {
+            *s = &s[1..];
+            true
+        } else {
+            false
+        }
+    }
+    fn sum(s: &mut &[u8], depth: u8) -> Option<f64> {
+        let mut v = product(s, depth)?;
+        loop {
+            if eat(s, b'+') { v += product(s, depth)?; } else if eat(s, b'-') { v -= product(s, depth)?; } else { return Some(v); }
+        }
+    }
+    fn product(s: &mut &[u8], depth: u8) -> Option<f64> {
+        let mut v = power(s, depth)?;
+        loop {
+            if eat(s, b'*') { v *= power(s, depth)?; } else if eat(s, b'/') { v /= power(s, depth)?; } else if eat(s, b'%') { v %= power(s, depth)?; } else { return Some(v); }
+        }
+    }
+    fn power(s: &mut &[u8], depth: u8) -> Option<f64> {
+        if depth > 40 {
+            return None;
+        }
+        if eat(s, b'-') {
+            return Some(-power(s, depth + 1)?);
+        }
+        let v = if eat(s, b'(') {
+            let v = sum(s, depth + 1)?;
+            if !eat(s, b')') {
+                return None;
+            }
+            v
+        } else {
+            let n = s.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
+            let v = std::str::from_utf8(&s[..n]).ok()?.parse().ok()?;
+            *s = &s[n..];
+            v
+        };
+        if eat(s, b'^') { Some(v.powf(power(s, depth + 1)?)) } else { Some(v) }
+    }
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if t.len() > 100 || !t.chars().skip(1).any(|c| "+-*/%^".contains(c)) {
+        return None;
+    }
+    let mut s = t.as_bytes();
+    let v = sum(&mut s, 0)?;
+    (s.is_empty() && v.is_finite()).then_some(v)
+}
+
+fn web_url(q: &str) -> String {
+    let mut url = String::from("https://www.google.com/search?q=");
+    for b in q.bytes() {
+        if b.is_ascii_alphanumeric() {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+impl App {
+    unsafe fn toggle_launcher(&mut self) {
+        if self.lmode {
+            self.end_search(true);
+            return;
+        }
+        if matches!(self.popup, Popup::Downloading) {
+            return;
+        }
+        self.end_search(false);
+        self.prev_fg = GetForegroundWindow();
+        self.search_active = true;
+        self.query.clear();
+        self.caret_on = true;
+        self.caret_t = Instant::now();
+        let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+        self.upd_gen += 1;
+        self.apps = scan_apps();
+        self.procs = None;
+        self.popup = Popup::Launcher;
+        self.launcher_refresh();
+        self.apply_size();
+        let _ = SetForegroundWindow(self.hwnd);
+        if GetForegroundWindow() != self.hwnd {
+            keybd_event(0x12, 0, KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        let _ = SetFocus(self.hwnd);
+    }
+
+    fn launcher_results(&mut self) -> Vec<Hit> {
+        let raw = String::from_utf16_lossy(&self.query);
+        let q = raw.trim().to_lowercase();
+        let mut v = Vec::new();
+        if raw.is_empty() {
+            v.push(hit("kill", "Close a running program", "\u{E7BA}", Act::Fill("kill ")));
+            v.push(hit("s", "Windows settings", "\u{E713}", Act::Fill("s ")));
+            v.push(hit("?", "Search the web", "\u{E774}", Act::Fill("? ")));
+            v.push(hit("25*4", "Type maths to get the answer", "\u{E8EF}", Act::Fill("")));
+            v.push(hit("lock", "Lock, restart or shut down", "\u{E72E}", Act::Fill("lock")));
+            return v;
+        }
+        if let Some(rest) = raw.to_lowercase().strip_prefix("kill ") {
+            let procs = self.procs.get_or_insert_with(process_names);
+            return procs
+                .iter()
+                .filter(|n| n.to_lowercase().contains(rest.trim()))
+                .map(|n| hit(n.clone(), "Force close (unsaved work is lost)", "\u{E7BA}", Act::Kill(n.clone())))
+                .collect();
+        }
+        if let Some(rest) = q.strip_prefix('?') {
+            let rest = rest.trim();
+            v.push(hit(format!("Search the web for {rest}"), "Opens in your browser", "\u{E774}", Act::Open(web_url(rest))));
+            return v;
+        }
+        let settings_only = raw.to_lowercase().starts_with("s ");
+        let sq = if settings_only { q.get(1..).unwrap_or("").trim().to_string() } else { q.clone() };
+        if !settings_only {
+            if let Some(n) = calc(&q) {
+                let text = format!("{}", (n * 1e10).round() / 1e10);
+                v.push(hit(text.clone(), "Enter copies the answer", "\u{E8EF}", Act::Copy(text)));
+            }
+            let mut apps: Vec<&(String, String)> = self.apps.iter().filter(|a| a.0.to_lowercase().contains(&q)).collect();
+            apps.sort_by_key(|a| !a.0.to_lowercase().starts_with(&q));
+            for (name, path) in apps {
+                v.push(Hit { title: name.clone(), sub: "App".into(), glyph: "\u{E71D}", path: Some(path.clone()), act: Act::Open(path.clone()) });
+            }
+        }
+        for (name, page) in SETTINGS {
+            if name.to_lowercase().contains(&sq) {
+                v.push(hit(name, "Windows settings", "\u{E713}", Act::Open(format!("ms-settings:{page}"))));
+            }
+        }
+        if q.len() >= 3 {
+            let power: [(&str, &'static str, Act); 3] = [
+                ("Lock", "\u{E72E}", Act::Sys("rundll32.exe", &["user32.dll,LockWorkStation"])),
+                ("Restart", "\u{E777}", Act::Sys("shutdown.exe", &["/r", "/t", "0"])),
+                ("Shut down", "\u{E7E8}", Act::Sys("shutdown.exe", &["/s", "/t", "0"])),
+            ];
+            for (name, glyph, act) in power {
+                if name.to_lowercase().starts_with(&q) {
+                    v.push(hit(name, "This PC", glyph, act));
+                }
+            }
+        }
+        if !settings_only {
+            v.push(hit(format!("Search the web for {}", raw.trim()), "Opens in your browser", "\u{E774}", Act::Open(web_url(raw.trim()))));
+        }
+        v
+    }
+
+    unsafe fn launcher_refresh(&mut self) {
+        self.hits = self.launcher_results();
+        self.sel = 0;
+        self.top = 0;
+        self.launcher_textures();
+    }
+
+    unsafe fn launcher_move(&mut self, down: bool) {
+        if self.hits.is_empty() {
+            return;
+        }
+        self.sel = if down { (self.sel + 1).min(self.hits.len() - 1) } else { self.sel.saturating_sub(1) };
+        let top = self.top.clamp((self.sel + 1).saturating_sub(LROWS), self.sel);
+        if top != self.top {
+            self.top = top;
+            self.launcher_textures();
+        }
+        self.dirty = true;
+        self.wake();
+    }
+
+    unsafe fn launcher_textures(&mut self) {
+        let u = self.ui;
+        let s = |v: f32| (v * u).round() as i32;
+        let rows: Vec<Hit> = self.hits.iter().skip(self.top).take(LROWS).cloned().collect();
+        self.hit_icons = rows.iter().map(|h| h.path.as_ref().and_then(|p| self.icon_for(p))).collect();
+        let icons: Vec<bool> = self.hit_icons.iter().map(|i| i.is_some()).collect();
+        let q = String::from_utf16_lossy(&self.query);
+        let width = if q.is_empty() { 0 } else { text_w(&q, w!("Segoe UI"), s(19.0), 400) };
+        self.caret_x = (width as f32).min((LW - 180.0) * u);
+        let time = clock_strings().0;
+        let f = |hdc: HDC| {
+            let text = |t: &str, face: PCWSTR, size: f32, gray: u8, r: [f32; 4], align: DRAW_TEXT_FORMAT| {
+                dt(hdc, t, face, s(size), 400, gray, RECT { left: s(r[0]), top: s(r[1]), right: s(r[0] + r[2]), bottom: s(r[1] + r[3]) },
+                   align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            };
+            let (font, glyphs) = (w!("Segoe UI"), w!("Segoe Fluent Icons"));
+            let (shown, gray) = if q.is_empty() { ("Type here to search", 150) } else { (q.as_str(), 255) };
+            let align = if width as f32 > self.caret_x { DT_RIGHT } else { DT_LEFT };
+            text(shown, font, 19.0, gray, [24.0, 12.0, LW - 180.0, 42.0], align);
+            text(&time, font, 16.0, 200, [LW - 150.0, 12.0, 80.0, 42.0], DT_RIGHT);
+            text("\u{E721}", glyphs, 22.0, 200, [LW - 62.0, 12.0, 40.0, 42.0], DT_CENTER);
+            for (i, h) in rows.iter().enumerate() {
+                let y = LHEAD + 4.0 + i as f32 * LROW;
+                if !icons[i] {
+                    text(h.glyph, glyphs, 24.0, 255, [18.0, y + 8.0, 40.0, 42.0], DT_CENTER);
+                }
+                text(&h.title, font, 16.0, 255, [70.0, y + 6.0, LW - 150.0, 24.0], DT_LEFT);
+                text(&h.sub, font, 12.0, 180, [70.0, y + 30.0, LW - 150.0, 20.0], DT_LEFT);
+                text(&format!("Alt+{}", i + 1), font, 11.0, 170, [LW - 68.0, y + 18.0, 50.0, 22.0], DT_CENTER);
+            }
+        };
+        self.tex.popup = text_tex(&self.gfx.dev, s(LW), s(LH), &f);
+        self.dirty = true;
+        self.wake();
+    }
+
+    unsafe fn launcher_run(&mut self, i: usize) {
+        let Some(h) = self.hits.get(i).cloned() else { return };
+        if let Act::Fill(t) = h.act {
+            self.query = t.encode_utf16().collect();
+            self.launcher_refresh();
+            return;
+        }
+        self.end_search(matches!(h.act, Act::Copy(_) | Act::Kill(_)));
+        match h.act {
+            Act::Open(path) => open_path(&path),
+            Act::Copy(text) => {
+                use std::io::Write;
+                if let Ok(mut child) = hidden_cmd("clip.exe", &[]).stdin(std::process::Stdio::piped()).spawn() {
+                    if let Some(mut pipe) = child.stdin.take() {
+                        let _ = pipe.write_all(text.as_bytes());
+                    }
+                }
+            }
+            Act::Kill(name) => {
+                let _ = hidden_cmd("taskkill.exe", &["/f", "/im", &name]).spawn();
+            }
+            Act::Sys(exe, args) => {
+                let _ = hidden_cmd(exe, args).spawn();
+            }
+            Act::Fill(_) => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------- volume + wifi
@@ -3008,7 +3558,68 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if p.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    // NOTE: always use (*p) in short statements; the popup menu runs a nested message loop.
+    if (*p).lmode {
+        let row = |y: f32| {
+            let r = (y / (*p).ui - LHEAD - 4.0) / LROW;
+            (r >= 0.0 && ((*p).top + r as usize) < (&(*p).hits).len() && r < LROWS as f32).then(|| (*p).top + r as usize)
+        };
+        match msg {
+            WM_MOUSEMOVE => {
+                if let Some(i) = row(hi(lp)) {
+                    if i != (*p).sel {
+                        (*p).sel = i;
+                        (*p).dirty = true;
+                        (*p).wake();
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                if let Some(i) = row(hi(lp)) {
+                    (*p).launcher_run(i);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                (*p).launcher_move(((wp.0 >> 16) as u16 as i16) < 0);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONUP | WM_MOUSELEAVE => return LRESULT(0),
+            _ => {}
+        }
+    }
+    // the floating button shown while locked: drag to move, click to unlock
+    if (*p).puck {
+        match msg {
+            WM_LBUTTONDOWN => {
+                let mut c = POINT::default();
+                let _ = GetCursorPos(&mut c);
+                (*p).puck_grab = Some((c.x, c.y, (*p).puck_pos));
+                (*p).puck_moved = false;
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                (*p).puck_drag();
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let held = (*p).puck_grab.take().is_some();
+                let _ = ReleaseCapture();
+                if held && (*p).puck_moved {
+                    let pos = (*p).puck_pos;
+                    let _ = std::fs::write(data_dir().join("puck.txt"), format!("{} {}", pos.0, pos.1));
+                    (*p).gfx.dup = None;
+                    (*p).gfx.ensure_dup();
+                } else if held {
+                    (*p).on_command(11, None);
+                }
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP | WM_MOUSEWHEEL | WM_MOUSELEAVE | WM_CAPTURECHANGED => return LRESULT(0),
+            _ => {}
+        }
+    }
     match msg {
         WM_SETCURSOR => {
             if (*p).resizing || (*p).hover == Some(Zone::Grip) {
@@ -3068,7 +3679,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             let z = (*p).zone_at(lo(lp), hi(lp));
             (*p).press = z;
-            if z.is_none() && matches!((*p).popup, Popup::Wifi | Popup::Sound) && !inside(&(*p).layout().popup, lo(lp), hi(lp)) {
+            if z.is_none() && matches!((*p).popup, Popup::Wifi | Popup::Sound | Popup::Menu) && !inside(&(*p).layout().popup, lo(lp), hi(lp)) {
                 (*p).set_popup(Popup::None);
             }
             (*p).press_xy = (lo(lp), hi(lp));
@@ -3133,6 +3744,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if matches!((*p).popup, Popup::Apps) {
                     (*p).build_popup();
                 }
+                if (*p).lmode && c != 9 && c != 13 && c != 27 {
+                    (*p).launcher_refresh();
+                }
                 (*p).dirty = true;
                 (*p).wake();
             }
@@ -3147,6 +3761,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         (*p).popup_click(usize::MAX);
                     }
                 }
+                0x26 | 0x28 if (*p).lmode => (*p).launcher_move(wp.0 == 0x28),
                 0x0D => {
                     if (*p).search_active {
                         (*p).submit_search();
@@ -3166,6 +3781,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else {
                 (*p).app_wheel(up);
                 (*p).wake();
+            }
+            LRESULT(0)
+        }
+        WM_ALTSPACE => {
+            (*p).toggle_launcher();
+            LRESULT(0)
+        }
+        WM_SYSCHAR => LRESULT(0),
+        WM_SYSCOMMAND if wp.0 & 0xFFF0 == SC_KEYMENU as usize => LRESULT(0),
+        WM_SYSKEYDOWN if (*p).lmode => {
+            match wp.0 as u32 {
+                k @ 0x31..=0x35 => {
+                    let i = (*p).top + (k - 0x31) as usize;
+                    (*p).launcher_run(i);
+                }
+                0x73 => (*p).end_search(true), // Alt+F4 closes the panel, not the dock
+                _ => {}
             }
             LRESULT(0)
         }
@@ -3194,47 +3826,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONUP => {
             let target = match (*p).zone_at(lo(lp), hi(lp)) {
-                Some(Zone::App(i)) => Some(i),
+                Some(Zone::App(i)) => (&(*p).items).get(i).map(|it| it.path.clone()),
                 _ => None,
             };
-            let (hidetb, autost) = ((*p).hide_taskbar, (*p).autostart);
-            let (pinned, light, auto) = match target {
-                Some(i) => ((&(*p).items)[i].pinned, (*p).light, (*p).autohide),
-                None => (false, (*p).light, (*p).autohide),
-            };
-            let menu = CreatePopupMenu().unwrap_or_default();
-            if target.is_some() {
-                if pinned {
-                    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Unpin from dock"));
-                } else {
-                    let _ = AppendMenuW(menu, MF_STRING, 2, w!("Pin to dock"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            (*p).menu_target = target;
+            (*p).menu_x = lo(lp);
+            if matches!((*p).popup, Popup::Menu) {
+                (*p).set_popup(Popup::None);
             }
-            let _ = AppendMenuW(menu, if auto { MF_STRING | MF_CHECKED } else { MF_STRING }, 5, w!("Auto-hide"));
-            let _ = AppendMenuW(menu, if hidetb { MF_STRING | MF_CHECKED } else { MF_STRING }, 6, w!("Hide Windows taskbar"));
-            let _ = AppendMenuW(menu, if autost { MF_STRING | MF_CHECKED } else { MF_STRING }, 7, w!("Start with Windows"));
-            let shot = (*p).shot;
-            let _ = AppendMenuW(menu, if shot { MF_STRING | MF_CHECKED } else { MF_STRING }, 9, w!("Screenshot mode"));
-            let max_on = !data_dir().join("nomax.txt").exists();
-            let _ = AppendMenuW(menu, if max_on { MF_STRING | MF_CHECKED } else { MF_STRING }, 10, w!("Open apps maximized"));
-            let _ = AppendMenuW(menu, MF_STRING, 8, w!("Check for updates"));
-            let _ = AppendMenuW(menu, MF_STRING, 3, if light { w!("Dark glass") } else { w!("Light glass") });
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit Marshall Flow"));
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            set_menu_theme(!light);
-            (*p).menu_open = true;
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, None);
-            let _ = DestroyMenu(menu);
-            (*p).menu_open = false;
-            (*p).hide_at = Instant::now() + Duration::from_millis(700);
-            if cmd.0 != 0 {
-                (*p).on_command(cmd.0 as u32, target);
-            }
-            (*p).wake();
+            (*p).flyout(Popup::Menu);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -3499,6 +4099,22 @@ unsafe fn run() -> Result<()> {
         nets: Vec::new(),
         wifi_rx: None,
         seen: None,
+        locked: data_dir().join("lock.txt").exists(),
+        puck: false,
+        puck_pos: std::fs::read_to_string(data_dir().join("puck.txt"))
+            .ok()
+            .and_then(|t| t.split_once(' ').and_then(|(x, y)| Some((x.parse().ok()?, y.trim().parse().ok()?))))
+            .unwrap_or((mon.right - 80, mon.top + (mon.bottom - mon.top) * 7 / 10)),
+        puck_grab: None,
+        puck_moved: false,
+        menu_x: 0.0,
+        lmode: false,
+        hits: Vec::new(),
+        hit_icons: Vec::new(),
+        sel: 0,
+        top: 0,
+        procs: None,
+        menu_target: None,
         resizing: false,
         scroll: 0,
         tiles: Vec::new(),
