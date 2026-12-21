@@ -4,13 +4,13 @@
 // + one textured quad per icon.  No WebView, no GDI painting.
 #![windows_subsystem = "windows"]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender, Receiver};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -344,6 +344,22 @@ unsafe fn class_name(h: HWND) -> String {
 
 unsafe fn set_taskbar(show: bool) {
     let cmd = if show { SW_SHOW } else { SW_HIDE };
+    if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+        let mut bar = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() };
+        let now = SHAppBarMessage(ABM_GETSTATE, &mut bar) as u32;
+        let saved = data_dir().join("taskbar.txt");
+        if !show && now & ABS_AUTOHIDE == 0 {
+            let _ = std::fs::write(&saved, now.to_string());
+            bar.lParam = LPARAM((now | ABS_AUTOHIDE) as isize);
+            SHAppBarMessage(ABM_SETSTATE, &mut bar);
+        } else if show {
+            if let Some(old) = std::fs::read_to_string(&saved).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
+                bar.lParam = LPARAM(old as isize);
+                SHAppBarMessage(ABM_SETSTATE, &mut bar);
+                let _ = std::fs::remove_file(&saved);
+            }
+        }
+    }
     for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
         if let Ok(h) = FindWindowW(cls, PCWSTR::null()) {
             let _ = ShowWindow(h, cmd);
@@ -1410,6 +1426,7 @@ struct App {
     vol: (f32, bool), // volume, muted
     nets: Vec<Net>,
     wifi_rx: Option<Receiver<Vec<Net>>>,
+    seen: Option<HashSet<isize>>,
     resizing: bool,
     scroll: usize,
     tiles: Vec<Option<ID3D11ShaderResourceView>>,
@@ -2598,14 +2615,36 @@ impl App {
         save_cfg(self.light, self.autohide, self.hide_taskbar);
     }
 
+    fn wanted_area(&self) -> RECT {
+        let mut wa = self.mon;
+        if !self.autohide {
+            wa.bottom -= ((BODY_H + MARGIN_BOTTOM) * self.ui).round() as i32; // dock stays visible: keep its space free
+        }
+        wa
+    }
+
+    /// maximize windows that have just opened (never ones you already had or resized)
+    unsafe fn maximize_new(&mut self) {
+        let mut wins: Vec<HWND> = Vec::new();
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut wins as *mut Vec<HWND> as isize));
+        if let Some(seen) = &self.seen {
+            if !data_dir().join("nomax.txt").exists() {
+                for &h in &wins {
+                    let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+                    let resizable = style & WS_MAXIMIZEBOX.0 != 0 && style & WS_THICKFRAME.0 != 0;
+                    if !seen.contains(&(h.0 as isize)) && h != self.hwnd && resizable && !IsIconic(h).as_bool() && !IsZoomed(h).as_bool() {
+                        let _ = ShowWindow(h, SW_MAXIMIZE);
+                    }
+                }
+            }
+        }
+        self.seen = Some(wins.iter().map(|h| h.0 as isize).collect());
+    }
+
     unsafe fn apply_taskbar(&mut self) {
         if self.hide_taskbar {
             set_taskbar(false);
-            let mut wa = self.mon;
-            if !self.autohide {
-                wa.bottom -= ((BODY_H + MARGIN_BOTTOM) * self.ui).round() as i32; // dock stays visible: keep its space free
-            }
-            set_work_area(wa);
+            set_work_area(self.wanted_area());
         } else {
             set_taskbar(true);
             restore_work_area();
@@ -2696,7 +2735,11 @@ impl App {
             self.dirty = true;
             self.wake();
         }
-        if self.hide_taskbar && taskbar_visible() {
+        self.maximize_new();
+        let mut area = RECT::default();
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut area as *mut RECT as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        // Explorer sometimes puts the empty strip back, so check it too
+        if self.hide_taskbar && (taskbar_visible() || area != self.wanted_area()) {
             self.apply_taskbar();
         }
 
@@ -2821,6 +2864,12 @@ impl App {
                 self.apply_taskbar();
             }
             8 => self.start_check(),
+            10 => {
+                let off = data_dir().join("nomax.txt");
+                if std::fs::remove_file(&off).is_err() {
+                    let _ = std::fs::write(&off, "");
+                }
+            }
             9 => {
                 self.shot = !self.shot;
                 let _ = SetWindowDisplayAffinity(self.hwnd, if self.shot { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
@@ -2847,6 +2896,7 @@ static DOCK: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static COMBO: AtomicBool = AtomicBool::new(false);
+static WIN_KEY: AtomicU32 = AtomicU32::new(0x5B);
 
 unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
@@ -2854,20 +2904,34 @@ unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         if k.flags.0 & 0x10 == 0 {
             // real key presses only, not ones sent by programs
             let up = matches!(wp.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+            let ext = if k.flags.0 & 0x01 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
             if k.vkCode == 0x5B || k.vkCode == 0x5C {
-                if !up {
-                    WIN_DOWN.store(true, Relaxed);
-                    COMBO.store(false, Relaxed);
-                } else if WIN_DOWN.swap(false, Relaxed) && !COMBO.load(Relaxed) && !PAUSED.load(Relaxed) {
-                    // a blank key before the release stops the Start menu opening
+                // hold the Windows key back, so Windows never sees a lone tap of it
+                if !up && !PAUSED.load(Relaxed) {
+                    if !WIN_DOWN.swap(true, Relaxed) {
+                        WIN_KEY.store(k.vkCode, Relaxed);
+                        COMBO.store(false, Relaxed);
+                    }
+                    return LRESULT(1);
+                }
+                if up && WIN_DOWN.swap(false, Relaxed) && !COMBO.load(Relaxed) {
+                    // a blank key lets the dock take keyboard focus
                     keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
                     keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    keybd_event(k.vkCode as u8, 0, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY, 0);
                     let _ = PostMessageW(HWND(DOCK.load(Relaxed) as *mut c_void), WM_WINKEY, WPARAM(0), LPARAM(0));
                     return LRESULT(1);
                 }
-            } else if !up {
-                COMBO.store(true, Relaxed); // Win+E, Win+D... keep working as usual
+            } else if !up && WIN_DOWN.load(Relaxed) && !COMBO.swap(true, Relaxed) {
+                // Win+something: now hand Windows the key we held back, then this one, in order
+                if k.vkCode == 'L' as u32 {
+                    // Windows ignores a simulated Win+L, so lock directly
+                    WIN_DOWN.store(false, Relaxed);
+                    let _ = std::process::Command::new("rundll32.exe").arg("user32.dll,LockWorkStation").spawn();
+                } else {
+                    keybd_event(WIN_KEY.load(Relaxed) as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+                    keybd_event(k.vkCode as u8, k.scanCode as u8, ext, 0);
+                }
+                return LRESULT(1);
             }
         }
     }
@@ -3152,6 +3216,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = AppendMenuW(menu, if autost { MF_STRING | MF_CHECKED } else { MF_STRING }, 7, w!("Start with Windows"));
             let shot = (*p).shot;
             let _ = AppendMenuW(menu, if shot { MF_STRING | MF_CHECKED } else { MF_STRING }, 9, w!("Screenshot mode"));
+            let max_on = !data_dir().join("nomax.txt").exists();
+            let _ = AppendMenuW(menu, if max_on { MF_STRING | MF_CHECKED } else { MF_STRING }, 10, w!("Open apps maximized"));
             let _ = AppendMenuW(menu, MF_STRING, 8, w!("Check for updates"));
             let _ = AppendMenuW(menu, MF_STRING, 3, if light { w!("Dark glass") } else { w!("Light glass") });
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -3432,6 +3498,7 @@ unsafe fn run() -> Result<()> {
         vol: (0.0, false),
         nets: Vec::new(),
         wifi_rx: None,
+        seen: None,
         resizing: false,
         scroll: 0,
         tiles: Vec::new(),
