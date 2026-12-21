@@ -19,7 +19,7 @@ jobs:
         run: |
           $v = "${{ github.ref_name }}".TrimStart('v')
           $c = Get-Content Cargo.toml -Raw
-          $c = [regex]::Replace($c, '(?m)^version = "[^"]*"', "version = `"$v`"", 1)
+          $c = ([regex]'(?m)^version = "[^"]*"').Replace($c, "version = `"$v`"", 1)
           Set-Content Cargo.toml $c -NoNewline
 
       - name: Build
