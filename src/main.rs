@@ -67,7 +67,7 @@ const DESK_W: f32 = 20.0;
 const POPUP_W: f32 = 330.0;
 const POPUP_H: f32 = 128.0;
 const POPUP_GAP: f32 = 10.0;
-const DEFAULT_REPO: &str = "MarshalI-ly/MarshallFlow"; // GitHub "owner/repo" that /checkupd looks at (override with repo= in config.txt)
+const DEFAULT_REPO: &str = "MarshalI-ly/Marshall-Flow-Dock"; // GitHub "owner/repo" that /checkupd looks at (override with repo= in config.txt)
 
 const TIMER_FRAME: usize = 1;
 const TIMER_SLOW: usize = 2;
