@@ -78,7 +78,26 @@ const BELL_W: f32 = 40.0;
 const DESK_W: f32 = 20.0;
 const TRAY_W: f32 = 28.0; // the little ^ button for background apps
 const TRAY_COLS: usize = 5;
-const TRAY_PW: f32 = 14.0 * 2.0 + TRAY_COLS as f32 * 74.0;
+const APPS_X: f32 = PAD + SEARCH_W + SEP_W; // where the app icons start inside the dock
+const OFF: [f32; 4] = [-9999.0, 0.0, 1.0, 1.0]; // parking spot for widgets that moved to the top island
+
+// top island (the notch that slides down)
+const IW: f32 = 540.0; // expanded size (design px)
+const IH: f32 = 300.0;
+const PILL_W: f32 = 150.0; // collapsed size
+const PILL_H: f32 = 30.0;
+const IR: f32 = 26.0;
+/// colour choices in Settings (first = no tint)
+const TINTS: [(&str, u32); 9] = [
+    ("None", 0xB4B4B4), ("Blue", 0x3B82F6), ("Purple", 0x8B5CF6), ("Pink", 0xEC4899), ("Red", 0xEF4444),
+    ("Orange", 0xF97316), ("Yellow", 0xEAB308), ("Green", 0x22C55E), ("Teal", 0x14B8A6),
+];
+/// 0 = no tint, otherwise 0x01RRGGBB
+static TINT: AtomicU32 = AtomicU32::new(0);
+static APP: AtomicIsize = AtomicIsize::new(0);
+const TRAY_CW: f32 = 52.0; // one tray icon cell
+const TRAY_CH: f32 = 50.0;
+const TRAY_PW: f32 = 12.0 * 2.0 + TRAY_COLS as f32 * TRAY_CW;
 
 const POPUP_W: f32 = 330.0;
 const POPUP_H: f32 = 128.0;
@@ -134,7 +153,8 @@ fn body_w_design(n: usize, div: bool) -> f32 {
     if div {
         apps += SEP_W - GAP;
     }
-    2.0 * PAD + apps + 4.0 * SEP_W + SEARCH_W + MEDIA_W + CLOCK_W + TRAY_W + QS_W + BELL_W + DESK_W
+    // [M search][sep][apps ...][sep][^ background apps][time][show desktop]
+    2.0 * PAD + apps + 2.0 * SEP_W + SEARCH_W + TRAY_W + CLOCK_W + DESK_W
 }
 
 fn win_w_px(n: usize, div: bool, ui: f32) -> i32 {
@@ -148,6 +168,7 @@ cbuffer CB : register(b0) {
     float4 win;    // window w,h
     float4 body;   // dock body x,y,w,h in window px
     float4 opts;   // radius, light(0/1), has_backdrop(0/1), mouse_x (or -1)
+    float4 tint;   // custom colour rgb + strength (0 = none)
 };
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
@@ -238,6 +259,9 @@ float4 ps_glass(VSO i) : SV_Target {
         col = lerp(col, float3(0.05, 0.06, 0.09), 0.30) + 0.03;
     }
 
+    // user colour (Settings > Tint)
+    col = lerp(col, tint.rgb, tint.a);
+
     // soft top sheen + hover glow that follows the mouse
     float vy = saturate(lp.y / hs.y * 0.5 + 0.5);
     col += (1.0 - vy) * 0.05;
@@ -266,6 +290,7 @@ struct CB {
     win: [f32; 4],
     body: [f32; 4],
     opts: [f32; 4],
+    tint: [f32; 4],
 }
 // ---------------------------------------------------------------- helpers
 fn wide(s: &str) -> Vec<u16> {
@@ -338,13 +363,42 @@ fn save_cfg(light: bool, autohide: bool, hide_tb: bool) {
     let _ = std::fs::write(
         data_dir().join("config.txt"),
         format!(
-            "glass={}\r\nautohide={}\r\nhidetaskbar={}\r\nrepo={}\r\n",
+            "glass={}\r\nautohide={}\r\nhidetaskbar={}\r\ntint={:06X}\r\nrepo={}\r\n",
             if light { "light" } else { "dark" },
             if autohide { 1 } else { 0 },
             if hide_tb { 1 } else { 0 },
+            TINT.load(Relaxed) & 0xFF_FFFF,
             load_repo()
         ),
     );
+}
+
+/// saved tint colour (0 = none)
+fn load_tint() -> u32 {
+    let s = std::fs::read_to_string(data_dir().join("config.txt")).unwrap_or_default();
+    for l in s.lines() {
+        if let Some(h) = l.trim().strip_prefix("tint=") {
+            if let Ok(v) = u32::from_str_radix(h.trim(), 16) {
+                if v != 0 {
+                    return v | 0x0100_0000;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// glass colour for the shader: rgb + strength (strength 0 = untouched)
+fn user_tint() -> [f32; 4] {
+    let t = TINT.load(Relaxed);
+    if t == 0 {
+        return [0.0; 4];
+    }
+    [((t >> 16) & 255) as f32 / 255.0, ((t >> 8) & 255) as f32 / 255.0, (t & 255) as f32 / 255.0, 0.38]
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 unsafe fn class_name(h: HWND) -> String {
@@ -1457,12 +1511,14 @@ struct App {
     top: usize,
     procs: Option<Vec<String>>,
     menu_target: Option<String>,
+    menu_kind: u8, // 0 = dock settings, 1 = menu for an app on the dock, 2 = menu for a tray icon
     resizing: bool,
     scroll: usize,
     tiles: Vec<Option<ID3D11ShaderResourceView>>,
     tray_apps: Vec<(String, String)>, // background programs: (name, exe path)
     tray_icons: Vec<Option<ID3D11ShaderResourceView>>,
     tray_rx: Option<Receiver<Vec<(String, String)>>>,
+    isl: Option<Island>, // the notch at the top of the screen
 }
 
 unsafe fn launch_or_focus(it: &Item) {
@@ -1591,7 +1647,7 @@ impl App {
             Popup::Menu => (0..self.menu_items().len()).map(|i| [8.0, 8.0 + i as f32 * 32.0, MENU_W - 16.0, 30.0]).collect(),
             Popup::Sound => vec![[14.0, 50.0, 42.0, 38.0], [68.0, 54.0, 244.0, 30.0], wide_btn],
             Popup::Wifi => (0..self.nets.len()).map(|i| [12.0, 46.0 + i as f32 * 38.0, POPUP_W - 24.0, 34.0]).chain([wide_btn]).collect(),
-            Popup::Tray => (0..self.tray_apps.len()).map(|i| [14.0 + (i % TRAY_COLS) as f32 * 74.0, 44.0 + (i / TRAY_COLS) as f32 * 80.0, 74.0, 78.0]).collect(),
+            Popup::Tray => (0..self.tray_apps.len()).map(|i| [12.0 + (i % TRAY_COLS) as f32 * TRAY_CW, 12.0 + (i / TRAY_COLS) as f32 * TRAY_CH, TRAY_CW, TRAY_CH]).collect(),
             _ => popup_btn_design(&popup_labels(&self.popup)),
         }
     }
@@ -1608,7 +1664,7 @@ impl App {
             Popup::Sound => (POPUP_W, 148.0),
             Popup::Menu => (MENU_W, 16.0 + self.menu_items().len() as f32 * 32.0),
             Popup::Wifi => (POPUP_W, 102.0 + self.nets.len().max(1) as f32 * 38.0),
-            Popup::Tray => (TRAY_PW, if self.tray_apps.is_empty() { 96.0 } else { 54.0 + self.tray_apps.len().div_ceil(TRAY_COLS) as f32 * 80.0 }),
+            Popup::Tray => (TRAY_PW, if self.tray_apps.is_empty() { 64.0 } else { 24.0 + self.tray_apps.len().div_ceil(TRAY_COLS) as f32 * TRAY_CH }),
             _ => (POPUP_W, POPUP_H),
         }
     }
@@ -1663,7 +1719,7 @@ impl App {
         let u = self.ui;
         let (bx, _) = self.body_x();
         let (first, _, pitch) = self.strip();
-        (0..self.items.len()).map(|i| bx + (PAD + (i as f32 - first as f32) * pitch + (pitch - ICON) / 2.0) * u).collect()
+        (0..self.items.len()).map(|i| bx + (APPS_X + (i as f32 - first as f32) * pitch + (pitch - ICON) / 2.0) * u).collect()
     }
 
     fn app_centers(&self) -> Vec<f32> {
@@ -1679,7 +1735,7 @@ impl App {
 
         let base = by + 48.0 * u;
         let lefts = self.app_lefts();
-        let mut x = bx + (PAD + self.dock_w - body_w_design(0, false)) * u;
+        let area = self.dock_w - body_w_design(0, false); // width the app icons share
         let (first, shown, _) = self.strip();
         let mut apps = Vec::new();
         let mut bars = Vec::new();
@@ -1703,29 +1759,20 @@ impl App {
             let lc = self.left_count();
             seps.push(rr([lefts[lc - 1] + ICON * u + 8.0 * u, by + 15.0 * u, line, 34.0 * u]));
         }
-        let mut sep = |x: &mut f32| {
-            seps.push(rr([*x + 8.0 * u, by + 15.0 * u, line, 34.0 * u]));
-            *x += SEP_W * u;
-        };
-        sep(&mut x);
-        let search = rr([x, by + 10.0 * u, SEARCH_W * u, 44.0 * u]);
-        x += SEARCH_W * u;
-        sep(&mut x);
-        let media = rr([x, by + 4.0 * u, MEDIA_W * u, 56.0 * u]);
-        let btn = |cx: f32| rr([x + (cx - 14.0) * u, by + 4.0 * u + 33.0 * u, 28.0 * u, 24.0 * u]);
-        let (prev, play, next) = (btn(66.0), btn(100.0), btn(134.0));
-        x += MEDIA_W * u;
-        sep(&mut x);
-        let clock = rr([x, by + 4.0 * u, CLOCK_W * u, 56.0 * u]);
-        x += CLOCK_W * u;
-        sep(&mut x);
+        // search / M logo at the very start, then a separator, then the apps
+        let search = rr([bx + PAD * u, by + 10.0 * u, SEARCH_W * u, 44.0 * u]);
+        seps.push(rr([bx + (PAD + SEARCH_W) * u + 8.0 * u, by + 15.0 * u, line, 34.0 * u]));
+        // after the apps: separator, background-apps button, time, show-desktop strip
+        let mut x = bx + (APPS_X + area) * u;
+        seps.push(rr([x + 8.0 * u, by + 15.0 * u, line, 34.0 * u]));
+        x += SEP_W * u;
         let tray = rr([x, by + 10.0 * u, TRAY_W * u, 44.0 * u]);
         x += TRAY_W * u;
-        let qs = rr([x, by + 10.0 * u, QS_W * u, 44.0 * u]);
-        x += QS_W * u;
-        let bell = rr([x, by + 10.0 * u, BELL_W * u, 44.0 * u]);
-        x += BELL_W * u;
+        let clock = rr([x, by + 4.0 * u, CLOCK_W * u, 56.0 * u]);
+        x += CLOCK_W * u;
         let desk = rr([x + 4.0 * u, by + 10.0 * u, 16.0 * u, 44.0 * u]);
+        // music, wifi, sound, bluetooth and notifications now live in the top island
+        let (media, prev, play, next, qs, bell) = (OFF, OFF, OFF, OFF, OFF, OFF);
         let (pw, ph) = (self.popup_size().0 * u, self.popup_size().1 * u);
         let popup_y = self.win_h as f32 - (MARGIN_BOTTOM + BODY_H + POPUP_GAP) * u - ph;
         let anchor = match self.popup {
@@ -1884,6 +1931,10 @@ impl App {
         if let Some(found) = self.wifi_rx.as_ref().and_then(|r| r.try_recv().ok()) {
             self.nets = found;
             self.wifi_rx = None;
+            if let Some(i) = self.isl.as_mut() {
+                i.rebuild = true;
+                i.dirty = true;
+            }
             if matches!(self.popup, Popup::Wifi) {
                 self.build_popup();
                 self.apply_size();
@@ -2013,6 +2064,7 @@ impl App {
             win: [w, h, 0.0, 0.0],
             body: if self.puck || self.lmode { [0.0, 0.0, w, h] } else { l.body },
             opts: [if self.lmode { 22.0 * u } else if self.puck { w / 2.0 } else { RADIUS * u }, if self.light { 1.0 } else { 0.0 }, if g.has_bd { 1.0 } else { 0.0 }, mouse],
+            tint: user_tint(),
         };
         // glass
         g.set_cb(&cb);
@@ -2191,7 +2243,7 @@ impl App {
             if matches!(self.popup, Popup::Tray) {
                 for (i, srv) in self.tray_icons.iter().enumerate() {
                     if let Some(r) = l.pbtn.get(i) {
-                        quad(&mut cb, srv, rr([r[0] + (r[2] - 32.0 * u) / 2.0, r[1] + 10.0 * u, 32.0 * u, 32.0 * u]));
+                        quad(&mut cb, srv, rr([r[0] + (r[2] - 28.0 * u) / 2.0, r[1] + (r[3] - 28.0 * u) / 2.0, 28.0 * u, 28.0 * u]));
                     }
                 }
             }
@@ -2417,21 +2469,13 @@ impl App {
             }
             self.tray_icons = icons;
             let h = self.popup_size().1;
+            // icons only, like the Windows tray flyout; the text texture is just the empty message
             let f = |hdc: HDC| {
-                dt(hdc, "Background apps", w!("Segoe UI"), s(18.0), 600, 255,
-                   RECT { left: s(20.0), top: s(10.0), right: s(TRAY_PW - 20.0), bottom: s(38.0) },
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 if apps.is_empty() {
-                    let t = if busy { "Looking\u{2026}" } else { "No background apps found." };
+                    let t = if busy { "Looking\u{2026}" } else { "No tray icons found" };
                     dt(hdc, t, w!("Segoe UI"), s(13.0), 400, 200,
-                       RECT { left: s(20.0), top: s(46.0), right: s(TRAY_PW - 20.0), bottom: s(80.0) },
+                       RECT { left: s(16.0), top: s(8.0), right: s(TRAY_PW - 16.0), bottom: s(56.0) },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                }
-                for (i, (name, _)) in apps.iter().enumerate() {
-                    let (x, y) = (14.0 + (i % TRAY_COLS) as f32 * 74.0, 44.0 + (i / TRAY_COLS) as f32 * 80.0);
-                    dt(hdc, name, w!("Segoe UI"), s(11.0), 400, 235,
-                       RECT { left: s(x + 2.0), top: s(y + 50.0), right: s(x + 72.0), bottom: s(y + 78.0) },
-                       DT_CENTER | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
             };
             self.tex.popup = text_tex(&self.gfx.dev, s(TRAY_PW), s(h), &f);
@@ -2559,9 +2603,14 @@ impl App {
             Popup::Menu => {
                 let item = self.menu_items().get(i).copied();
                 let target = self.menu_target.as_ref().and_then(|t| self.items.iter().position(|it| &it.path == t));
+                let path = self.menu_target.clone();
                 self.set_popup(Popup::None);
                 if let Some((_, cmd, _)) = item {
-                    self.on_command(cmd, target);
+                    match (cmd, path) {
+                        // app / tray-icon commands work on the exe path
+                        (1 | 2 | 20 | 21 | 22, Some(p)) => self.app_cmd(cmd, &p),
+                        _ => self.on_command(cmd, target),
+                    }
                 }
             }
             Popup::Sound => match i {
@@ -2875,9 +2924,19 @@ impl App {
 
     fn menu_items(&self) -> Vec<(&'static str, u32, bool)> {
         let mut v = Vec::new();
-        if let Some(t) = &self.menu_target {
-            let pinned = self.pinned.iter().any(|p| p.eq_ignore_ascii_case(t));
-            v.push(if pinned { ("Unpin from dock", 1, false) } else { ("Pin to dock", 2, false) });
+        // right-click on an app or a tray icon: that app's own menu. Dock settings only for empty spots.
+        if self.menu_kind != 0 {
+            if let Some(t) = &self.menu_target {
+                let pinned = self.pinned.iter().any(|p| p.eq_ignore_ascii_case(t));
+                let has_window = self.items.iter().any(|it| it.path.eq_ignore_ascii_case(t) && it.hwnd.is_some());
+                v.push(("Open", 20, false));
+                v.push(if pinned { ("Unpin from dock", 1, false) } else { ("Pin to dock", 2, false) });
+                if has_window {
+                    v.push(("Close window", 21, false));
+                }
+                v.push(("End task", 22, false));
+                return v;
+            }
         }
         v.extend([
             ("Lock dock", 11, self.locked),
@@ -2904,6 +2963,7 @@ impl App {
         let puck = self.locked && !self.search_active && !self.resizing && matches!(self.popup, Popup::None);
         if puck != self.puck {
             self.puck = puck;
+            self.island_show(!puck); // locked: the top island goes away too, unlocked: it comes back
             self.tracking = false; // re-arm "mouse left the dock" detection, or auto-hide never fires again
             self.hover = None;
             self.mx = -1000.0;
@@ -3015,12 +3075,14 @@ impl App {
             PAUSED.store(true, Relaxed);
             self.gfx.dup = None;
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            self.island_pause(true);
             return;
         }
         if !fs && self.paused {
             self.paused = false;
             PAUSED.store(false, Relaxed);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            self.island_pause(false);
             if !self.hidden {
                 self.gfx.ensure_dup();
             }
@@ -3037,6 +3099,12 @@ impl App {
             self.end_search(false); // lost keyboard focus somehow
         }
         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if let Some(i) = self.isl.as_ref() {
+            if i.shown {
+                let _ = SetWindowPos(i.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        self.island_slow();
         self.refresh_items(false);
         if matches!(self.popup, Popup::Sound) && !self.sliding && volume() != self.vol {
             self.vol = volume(); // changed from the keyboard or another app
@@ -3340,10 +3408,52 @@ fn pid_exe(pid: u32) -> Option<String> {
     }
 }
 
-/// programs running in your session that have no window (the kind that live in the tray): (name, exe path)
+/// folder ids Windows uses in front of tray-icon paths, turned back into real folders
+fn known_folder(guid: &str) -> Option<String> {
+    let env = |k: &str| std::env::var(k).ok();
+    match guid.to_uppercase().as_str() {
+        "{6D809377-6AF0-444B-8957-A3773F02200E}" => env("ProgramW6432").or_else(|| env("ProgramFiles")),
+        "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}" => env("ProgramFiles(x86)"),
+        "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}" => env("SystemRoot").map(|r| format!("{r}\\System32")),
+        "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}" => env("SystemRoot").map(|r| format!("{r}\\SysWOW64")),
+        "{F38BF404-1D43-42F2-9305-67DE0B28FC23}" => env("SystemRoot"),
+        "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}" => env("LOCALAPPDATA"),
+        "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}" => env("APPDATA"),
+        "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}" => env("ProgramData"),
+        "{5E6C858F-0E22-4760-9AFE-EA3317B67173}" => env("USERPROFILE"),
+        _ => None,
+    }
+}
+
+/// file names (lowercase) of every program Windows has a tray icon registered for.
+/// Windows 11 keeps this list in HKCU\Control Panel\NotifyIconSettings (it's what Settings > Taskbar shows).
+fn tray_registered() -> HashSet<String> {
+    let out = hidden_cmd("reg.exe", &["query", "HKCU\\Control Panel\\NotifyIconSettings", "/s", "/v", "ExecutablePath"]).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let mut set = HashSet::new();
+    for l in text.lines() {
+        let Some((_, val)) = l.split_once("REG_SZ") else { continue };
+        let mut p = val.trim().to_string();
+        if p.starts_with('{') {
+            if let Some(end) = p.find('}') {
+                if let Some(base) = known_folder(&p[..=end]) {
+                    p = format!("{base}{}", &p[end + 1..]);
+                }
+            }
+        }
+        if let Some(n) = Path::new(&p).file_name() {
+            set.insert(n.to_string_lossy().to_lowercase());
+        }
+    }
+    set
+}
+
+/// the tray icons: programs running right now that have a tray icon registered: (name, exe path).
+/// Falls back to "running programs with no window" on Windows versions that don't keep the list.
 fn tray_scan() -> Vec<(String, String)> {
     let out = hidden_cmd("tasklist.exe", &["/fo", "csv", "/nh", "/fi", "SESSIONNAME eq Console"]).output();
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let registered = tray_registered();
     let windowed: HashSet<String> = unsafe { enum_running() }.into_iter().map(|(p, _)| p.to_lowercase()).collect();
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
     let skip = ["marshallflow", "helper", "crashpad", "updater", "broker", "webview", "renderer", "runtimebroker", "conhost", "cmd.exe"];
@@ -3354,7 +3464,13 @@ fn tray_scan() -> Vec<(String, String)> {
         let pid = parts.nth(3).and_then(|p| p.parse::<u32>().ok());
         let Some(path) = pid.and_then(pid_exe) else { continue };
         let low = path.to_lowercase();
-        if low.starts_with(&root) || windowed.contains(&low) || skip.iter().any(|k| low.contains(k)) || !seen.insert(low) {
+        let file = Path::new(&low).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let keep = if registered.is_empty() {
+            !(low.starts_with(&root) || windowed.contains(&low) || skip.iter().any(|k| low.contains(k)))
+        } else {
+            registered.contains(&file) && file != "explorer.exe" && !low.contains("marshallflow")
+        };
+        if !keep || !seen.insert(file) {
             continue;
         }
         let name = Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -3446,6 +3562,43 @@ fn web_url(q: &str) -> String {
 }
 
 impl App {
+    /// commands from an app's / tray icon's right-click menu, by exe path
+    unsafe fn app_cmd(&mut self, cmd: u32, path: &str) {
+        let key = path.to_lowercase();
+        match cmd {
+            1 => {
+                self.pinned.retain(|p| p.to_lowercase() != key);
+                save_pinned(&self.pinned);
+                self.refresh_items(true);
+            }
+            2 => {
+                if !self.pinned.iter().any(|p| p.to_lowercase() == key) {
+                    self.pinned.push(path.to_string());
+                }
+                save_pinned(&self.pinned);
+                self.refresh_items(true);
+            }
+            20 => match self.items.iter().find(|it| it.path.to_lowercase() == key) {
+                Some(it) => launch_or_focus(it),
+                None => open_path(path),
+            },
+            21 => {
+                let h = self.items.iter().find(|it| it.path.to_lowercase() == key).and_then(|it| it.hwnd);
+                if let Some(h) = h {
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            22 => {
+                // like Task Manager's "End task": stop every process of that program
+                if let Some(name) = Path::new(path).file_name() {
+                    let n = name.to_string_lossy().to_string();
+                    let _ = hidden_cmd("taskkill.exe", &["/f", "/im", &n]).spawn();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn tray_scan_start(&mut self) {
         let (tx, rx) = channel();
         self.tray_rx = Some(rx);
@@ -3675,6 +3828,716 @@ fn wifi_list() -> Vec<Net> {
     v.sort_by_key(|n| (!n.2, 100 - n.1.min(100)));
     v.truncate(6);
     v
+}
+
+// ---------------------------------------------------------------- top island (the notch that slides down)
+#[derive(Clone, Copy)]
+enum IAct {
+    Tab(usize),
+    Mute,
+    Slider,
+    Wifi(usize),
+    Open(&'static str),
+    WinKey(u8),
+    Media(MediaCmd),
+    Cmd(u32),
+    Tint(usize),
+    Glass(bool),
+}
+
+/// commands shown as toggles in Settings (same numbers as the right-click menu)
+const ISL_TOGGLES: [u32; 6] = [5, 6, 7, 10, 11, 8];
+
+struct Island {
+    hwnd: HWND,
+    gfx: Gfx,
+    ui: f32,
+    wx: i32, // window left edge on screen
+    pw: i32, // window size in px (fixed, big enough for the open panel)
+    ph: i32,
+    open: f32, // 0 = small pill, 1 = open panel
+    want: bool,
+    scanned: bool,
+    tab: usize,
+    close_at: Instant,
+    last: Instant,
+    hover: Option<usize>,
+    press: Option<usize>,
+    slider: bool,
+    dirty: bool,
+    rebuild: bool,
+    interval: u32,
+    rgn: (i32, i32),
+    shown: bool,
+    key: String,
+    tex_pill: Option<ID3D11ShaderResourceView>,
+    tex_body: Option<ID3D11ShaderResourceView>,
+    swatches: Vec<Option<ID3D11ShaderResourceView>>,
+}
+
+/// anti-aliased premultiplied BGRA circle for the colour swatches
+fn circle_px(rgb: u32, d: usize) -> Vec<u8> {
+    let (r, g, b) = (((rgb >> 16) & 255) as f32, ((rgb >> 8) & 255) as f32, (rgb & 255) as f32);
+    let mut px = vec![0u8; d * d * 4];
+    let c = d as f32 / 2.0;
+    for y in 0..d {
+        for x in 0..d {
+            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+            let a = (c - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            let i = (y * d + x) * 4;
+            px[i] = (b * a) as u8;
+            px[i + 1] = (g * a) as u8;
+            px[i + 2] = (r * a) as u8;
+            px[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    px
+}
+
+unsafe fn make_island(hinst: HINSTANCE, mon: RECT, ui: f32, shown: bool) -> Result<Island> {
+    let class = w!("MarshallFlowIsland");
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(island_proc),
+        hInstance: hinst,
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        lpszClassName: class,
+        ..Default::default()
+    };
+    if RegisterClassExW(&wc) == 0 {
+        return Err(windows::core::Error::from_win32());
+    }
+    let s = |v: f32| (v * ui).round() as i32;
+    let (pw, ph) = (s(IW), s(IH));
+    let wx = mon.left + ((mon.right - mon.left) - pw) / 2;
+    let hwnd = CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        class,
+        w!("Marshall Flow Island"),
+        WS_POPUP,
+        wx,
+        mon.top,
+        pw,
+        ph,
+        None,
+        None,
+        hinst,
+        None,
+    )?;
+    let mut gfx = Gfx::new(hwnd, pw as u32, ph as u32, mon)?;
+    gfx.dup = None; // the island is near-black glass, it never needs the desktop capture
+    gfx.frozen = true;
+    let d = s(30.0).max(8) as usize;
+    let dev = gfx.dev.clone();
+    let swatches: Vec<Option<ID3D11ShaderResourceView>> =
+        TINTS.iter().map(|t| srv_from_pixels(&dev, d as u32, d as u32, &circle_px(t.1, d))).collect();
+    let (rw, rh) = (s(PILL_W), s(PILL_H));
+    let rx = (pw - rw) / 2;
+    SetWindowRgn(hwnd, CreateRectRgn(rx - 1, 0, rx + rw + 1, rh + 1), false);
+    if shown {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    SetTimer(hwnd, 1, 50, None);
+    Ok(Island {
+        hwnd,
+        gfx,
+        ui,
+        wx,
+        pw,
+        ph,
+        open: 0.0,
+        want: false,
+        scanned: false,
+        tab: 0,
+        close_at: Instant::now(),
+        last: Instant::now(),
+        hover: None,
+        press: None,
+        slider: false,
+        dirty: true,
+        rebuild: true,
+        interval: 50,
+        rgn: (rw, rh),
+        shown,
+        key: String::new(),
+        tex_pill: None,
+        tex_body: None,
+        swatches,
+    })
+}
+
+unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let p = APP.load(Relaxed) as *mut App;
+    if p.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    match msg {
+        WM_TIMER => {
+            (*p).island_tick();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            (*p).island_mouse(lo(lp), hi(lp), 0);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            (*p).island_mouse(lo(lp), hi(lp), 1);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            (*p).island_mouse(lo(lp), hi(lp), 2);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            (*p).island_mouse(0.0, 0.0, 3);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            if let Some(i) = (*p).isl.as_mut() {
+                i.dirty = true;
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(3), // MA_NOACTIVATE
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+impl App {
+    /// clickable things in the open panel, in design px inside the panel (same list is used for drawing and clicking)
+    fn island_hits(&self) -> Vec<(IAct, [f32; 4])> {
+        let tab = self.isl.as_ref().map_or(0, |i| i.tab);
+        let mut v: Vec<(IAct, [f32; 4])> = Vec::new();
+        for i in 0..4 {
+            v.push((IAct::Tab(i), [14.0 + i as f32 * 52.0, 10.0, 46.0, 34.0]));
+        }
+        match tab {
+            0 => {
+                v.push((IAct::Mute, [14.0, 64.0, 44.0, 36.0]));
+                v.push((IAct::Slider, [66.0, 64.0, 360.0, 36.0]));
+                for i in 0..self.nets.len().min(3) {
+                    v.push((IAct::Wifi(i), [14.0, 128.0 + i as f32 * 34.0, IW - 28.0, 32.0]));
+                }
+                v.push((IAct::Open("ms-settings:bluetooth"), [14.0, 244.0, 160.0, 40.0]));
+                v.push((IAct::Open("ms-settings:network-wifi"), [184.0, 244.0, 160.0, 40.0]));
+                v.push((IAct::Open("ms-settings:sound"), [354.0, 244.0, 172.0, 40.0]));
+            }
+            1 => {
+                v.push((IAct::Media(MediaCmd::Prev), [IW / 2.0 - 100.0, 160.0, 56.0, 48.0]));
+                v.push((IAct::Media(MediaCmd::Toggle), [IW / 2.0 - 28.0, 160.0, 56.0, 48.0]));
+                v.push((IAct::Media(MediaCmd::Next), [IW / 2.0 + 44.0, 160.0, 56.0, 48.0]));
+            }
+            2 => {
+                v.push((IAct::WinKey(b'N'), [24.0, 70.0, IW - 48.0, 48.0]));
+                v.push((IAct::Open("ms-settings:notifications"), [24.0, 130.0, IW - 48.0, 48.0]));
+            }
+            _ => {
+                v.push((IAct::Glass(false), [96.0, 62.0, 84.0, 34.0]));
+                v.push((IAct::Glass(true), [188.0, 62.0, 84.0, 34.0]));
+                for k in 0..TINTS.len() {
+                    v.push((IAct::Tint(k), [96.0 + k as f32 * 40.0, 110.0, 30.0, 30.0]));
+                }
+                for (i, c) in ISL_TOGGLES.iter().enumerate() {
+                    v.push((IAct::Cmd(*c), [14.0 + (i % 2) as f32 * 262.0, 158.0 + (i / 2) as f32 * 38.0, 250.0, 34.0]));
+                }
+            }
+        }
+        v
+    }
+
+    /// show or hide the whole island (hidden while the dock is locked)
+    unsafe fn island_show(&mut self, show: bool) {
+        if let Some(i) = self.isl.as_mut() {
+            if i.shown == show {
+                return;
+            }
+            i.shown = show;
+            i.open = 0.0;
+            i.want = false;
+            i.slider = false;
+            i.press = None;
+            i.hover = None;
+            i.last = Instant::now();
+            i.rebuild = true;
+            i.dirty = true;
+            let _ = ShowWindow(i.hwnd, if show && !self.paused { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+
+    /// hide the island while a full-screen app is in front
+    unsafe fn island_pause(&mut self, pause: bool) {
+        if let Some(i) = self.isl.as_mut() {
+            if i.shown {
+                let _ = ShowWindow(i.hwnd, if pause { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                i.dirty = true;
+            }
+        }
+    }
+
+    /// once a second: keep clock, battery, music and volume fresh
+    unsafe fn island_slow(&mut self) {
+        let (shown, open, dragging) = match self.isl.as_ref() {
+            Some(i) => (i.shown, i.open > 0.5, i.slider),
+            None => return,
+        };
+        if !shown {
+            return;
+        }
+        if open && !dragging {
+            self.vol = volume();
+        }
+        let m = self.media.lock().map(|g| g.clone()).unwrap_or_default();
+        let key = format!(
+            "{}|{:?}|{}|{}|{}|{}|{:?}|{}{}{}{}{}",
+            clock_strings().0, battery(), m.title, m.artist, m.playing, self.nets.len(), self.vol,
+            self.light, self.autohide, self.hide_taskbar, self.autostart, self.locked
+        );
+        if let Some(i) = self.isl.as_mut() {
+            if i.key != key {
+                i.key = key;
+                i.rebuild = true;
+                i.dirty = true;
+            }
+        }
+    }
+
+    unsafe fn island_tick(&mut self) {
+        if self.paused {
+            return;
+        }
+        match self.isl.as_ref() {
+            Some(i) if i.shown => {}
+            _ => return,
+        }
+        let mut c = POINT::default();
+        let _ = GetCursorPos(&mut c);
+        let now = Instant::now();
+        let mon_top = self.mon.top as f32;
+        let mut scan = false;
+        let rebuild: bool;
+        let dirty: bool;
+        let ms: u32;
+        {
+            let isl = self.isl.as_mut().unwrap();
+            let dt = now.duration_since(isl.last).as_secs_f32().min(0.1);
+            isl.last = now;
+            let u = isl.ui;
+            let (w, h) = (lerp(PILL_W, IW, isl.open) * u, lerp(PILL_H, IH, isl.open) * u);
+            let pad = 8.0 * u;
+            let mid = (isl.wx + isl.pw / 2) as f32;
+            let (cx, cy) = (c.x as f32, c.y as f32);
+            // hover is decided by where the mouse really is, so it can never get "stuck" open
+            let hot = cx >= mid - w / 2.0 - pad && cx <= mid + w / 2.0 + pad && cy >= mon_top - 2.0 && cy <= mon_top + h + pad;
+            if hot || isl.slider {
+                isl.want = true;
+                isl.close_at = now + Duration::from_millis(350);
+            } else if now >= isl.close_at {
+                isl.want = false;
+            }
+            if isl.want && isl.open < 0.05 && !isl.scanned {
+                isl.scanned = true;
+                scan = true;
+            }
+            if !isl.want {
+                isl.scanned = false;
+            }
+            let target = if isl.want { 1.0 } else { 0.0 };
+            let d = target - isl.open;
+            let mut anim = false;
+            if d.abs() > 0.004 {
+                isl.open += d * (1.0 - (-dt * 14.0).exp());
+                anim = true;
+            } else if isl.open != target {
+                isl.open = target;
+                anim = true;
+            }
+            if anim {
+                isl.dirty = true;
+                if isl.open == 0.0 {
+                    isl.hover = None;
+                    isl.press = None;
+                }
+            }
+            // the clickable area is only as big as what you can see
+            let (w2, h2) = ((lerp(PILL_W, IW, isl.open) * u).round() as i32, (lerp(PILL_H, IH, isl.open) * u).round() as i32);
+            if (w2, h2) != isl.rgn {
+                let rx = (isl.pw - w2) / 2;
+                SetWindowRgn(isl.hwnd, CreateRectRgn(rx - 1, 0, rx + w2 + 1, h2 + 1), false);
+                isl.rgn = (w2, h2);
+            }
+            rebuild = isl.rebuild;
+            dirty = isl.dirty;
+            ms = if anim || isl.open > 0.01 || isl.want { 16u32 } else { 80u32 };
+        }
+        if scan {
+            self.wifi_scan(None);
+            self.vol = volume();
+            if let Some(i) = self.isl.as_mut() {
+                i.rebuild = true;
+                i.dirty = true;
+            }
+        }
+        if rebuild || scan {
+            self.island_build();
+        }
+        if dirty || scan {
+            self.island_render();
+            if let Some(i) = self.isl.as_mut() {
+                i.dirty = false;
+            }
+        }
+        if let Some(i) = self.isl.as_mut() {
+            if i.interval != ms {
+                SetTimer(i.hwnd, 1, ms, None);
+                i.interval = ms;
+            }
+        }
+    }
+
+    unsafe fn island_slide(&mut self, x: f32, hits: &[(IAct, [f32; 4])], u: f32) {
+        if let Some((_, r)) = hits.iter().find(|h| matches!(h.0, IAct::Slider)) {
+            let v = (x - (r[0] + 10.0) * u) / ((r[2] - 20.0) * u);
+            self.set_volume(v);
+            if let Some(i) = self.isl.as_mut() {
+                i.rebuild = true;
+                i.dirty = true;
+            }
+        }
+    }
+
+    /// kind: 0 = move, 1 = button down, 2 = button up, 3 = capture lost
+    unsafe fn island_mouse(&mut self, x: f32, y: f32, kind: u8) {
+        let (u, hwnd, open) = match self.isl.as_ref() {
+            Some(i) => (i.ui, i.hwnd, i.open),
+            None => return,
+        };
+        if kind == 3 {
+            if let Some(i) = self.isl.as_mut() {
+                i.slider = false;
+                i.press = None;
+            }
+            return;
+        }
+        if open < 0.98 {
+            return;
+        }
+        let hits = self.island_hits();
+        let idx = hits.iter().position(|(_, r)| inside(&[r[0] * u, r[1] * u, r[2] * u, r[3] * u], x, y));
+        match kind {
+            0 => {
+                if self.isl.as_ref().map_or(false, |i| i.slider) {
+                    self.island_slide(x, &hits, u);
+                }
+                if let Some(i) = self.isl.as_mut() {
+                    if i.hover != idx {
+                        i.hover = idx;
+                        i.dirty = true;
+                    }
+                }
+            }
+            1 => {
+                if let Some(k) = idx {
+                    if matches!(hits[k].0, IAct::Slider) {
+                        if let Some(i) = self.isl.as_mut() {
+                            i.slider = true;
+                        }
+                        SetCapture(hwnd);
+                        self.island_slide(x, &hits, u);
+                    } else if let Some(i) = self.isl.as_mut() {
+                        i.press = Some(k);
+                    }
+                }
+            }
+            _ => {
+                let was_slider = self.isl.as_mut().map_or(false, |i| std::mem::replace(&mut i.slider, false));
+                let pressed = self.isl.as_mut().and_then(|i| i.press.take());
+                let _ = ReleaseCapture();
+                if was_slider {
+                    return;
+                }
+                if let (Some(p), Some(k)) = (pressed, idx) {
+                    if p == k {
+                        self.island_act(hits[k].0);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn island_act(&mut self, a: IAct) {
+        match a {
+            IAct::Tab(t) => {
+                if let Some(i) = self.isl.as_mut() {
+                    i.tab = t;
+                    i.hover = None;
+                }
+                if t == 0 {
+                    self.wifi_scan(None);
+                    self.vol = volume();
+                }
+            }
+            IAct::Mute => {
+                if let Some(e) = endpoint() {
+                    let _ = e.SetMute(!self.vol.1, std::ptr::null());
+                }
+                self.vol = volume();
+            }
+            IAct::Slider => {}
+            IAct::Wifi(i) => {
+                if let Some(n) = self.nets.get(i) {
+                    if !n.2 {
+                        let name = n.0.clone();
+                        self.wifi_scan(Some(name));
+                    }
+                }
+            }
+            IAct::Open(p) => open_path(p),
+            IAct::WinKey(k) => press_win(Some(k)),
+            IAct::Media(cmd) => self.media_click(cmd),
+            IAct::Cmd(c) => self.on_command(c, None),
+            IAct::Tint(k) => {
+                TINT.store(if k == 0 { 0 } else { TINTS[k].1 | 0x0100_0000 }, Relaxed);
+                self.save_all();
+                self.dirty = true;
+                self.wake();
+            }
+            IAct::Glass(light) => {
+                if light != self.light {
+                    self.on_command(3, None);
+                }
+            }
+        }
+        if let Some(i) = self.isl.as_mut() {
+            i.rebuild = true;
+            i.dirty = true;
+        }
+    }
+
+    /// text and glyph textures for the pill and the open panel
+    unsafe fn island_build(&mut self) {
+        let (u, dev, tab) = match self.isl.as_ref() {
+            Some(i) => (i.ui, i.gfx.dev.clone(), i.tab),
+            None => return,
+        };
+        let s = |v: f32| (v * u).round() as i32;
+        let time = clock_strings().0;
+        let bat = battery();
+        let m = self.media.lock().map(|g| g.clone()).unwrap_or_default();
+        let (vol, nets, busy) = (self.vol, self.nets.clone(), self.wifi_rx.is_some());
+        let toggles: [(&str, bool); 6] = [
+            ("Auto-hide dock", self.autohide),
+            ("Hide Windows taskbar", self.hide_taskbar),
+            ("Start with Windows", self.autostart),
+            ("Open apps maximized", !data_dir().join("nomax.txt").exists()),
+            ("Lock dock", self.locked),
+            ("Check for updates", false),
+        ];
+
+        // the small pill: wifi, sound, battery
+        let pg = [
+            "\u{E701}".to_string(),
+            if vol.1 { "\u{E74F}".to_string() } else { "\u{E767}".to_string() },
+            battery_glyph().unwrap_or_else(|| "\u{E702}".to_string()),
+        ];
+        let fp = |hdc: HDC| {
+            for (i, g) in pg.iter().enumerate() {
+                let i = i as f32;
+                dt(hdc, g, w!("Segoe Fluent Icons"), s(14.0), 400, 235,
+                   RECT { left: s(PILL_W / 3.0 * i), top: 0, right: s(PILL_W / 3.0 * (i + 1.0)), bottom: s(PILL_H) },
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        };
+        let tex_pill = text_tex(&dev, s(PILL_W), s(PILL_H), &fp);
+
+        // the open panel
+        let fb = |hdc: HDC| {
+            let text = |t: &str, face: PCWSTR, size: f32, gray: u8, r: [f32; 4], align: DRAW_TEXT_FORMAT| {
+                dt(hdc, t, face, s(size), 400, gray,
+                   RECT { left: s(r[0]), top: s(r[1]), right: s(r[0] + r[2]), bottom: s(r[1] + r[3]) },
+                   align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            };
+            let (font, icons) = (w!("Segoe UI"), w!("Segoe Fluent Icons"));
+            // tab bar
+            for (i, g) in ["\u{E701}", "\u{E8D6}", "\u{E7E7}", "\u{E713}"].iter().enumerate() {
+                text(g, icons, 18.0, if i == tab { 255 } else { 175 }, [14.0 + i as f32 * 52.0, 10.0, 46.0, 34.0], DT_CENTER);
+            }
+            let right = match bat {
+                Some((p, _)) => format!("{time}   {p}%"),
+                None => time.clone(),
+            };
+            text(&right, font, 15.0, 215, [IW - 170.0, 10.0, 156.0, 34.0], DT_RIGHT);
+
+            match tab {
+                0 => {
+                    text(if vol.1 { "\u{E74F}" } else { "\u{E767}" }, icons, 20.0, 255, [14.0, 64.0, 44.0, 36.0], DT_CENTER);
+                    text(&format!("{}%", (vol.0 * 100.0).round()), font, 14.0, 230, [432.0, 64.0, 94.0, 36.0], DT_RIGHT);
+                    text("Wi-Fi", font, 13.0, 170, [20.0, 104.0, 200.0, 22.0], DT_LEFT);
+                    if nets.is_empty() {
+                        text(if busy { "Searching\u{2026}" } else { "No networks found" }, font, 14.0, 200, [24.0, 128.0, 400.0, 32.0], DT_LEFT);
+                    }
+                    for (i, (name, signal, on)) in nets.iter().take(3).enumerate() {
+                        let y = 128.0 + i as f32 * 34.0;
+                        text(name, font, 14.0, 255, [24.0, y, 300.0, 32.0], DT_LEFT);
+                        let r = if *on { "Connected".to_string() } else { format!("{signal}%") };
+                        text(&r, font, 12.0, 190, [340.0, y, 176.0, 32.0], DT_RIGHT);
+                    }
+                    for (label, x, wd) in [("Bluetooth", 14.0, 160.0), ("Network", 184.0, 160.0), ("Sound", 354.0, 172.0)] {
+                        text(label, font, 14.0, 255, [x, 244.0, wd, 40.0], DT_CENTER);
+                    }
+                }
+                1 => {
+                    let (title, artist) = if m.has { (m.title.clone(), m.artist.clone()) } else { ("Nothing playing".to_string(), String::new()) };
+                    dt(hdc, &title, font, s(22.0), 600, 255,
+                       RECT { left: s(24.0), top: s(72.0), right: s(IW - 24.0), bottom: s(106.0) },
+                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    text(&artist, font, 15.0, 180, [24.0, 108.0, IW - 48.0, 26.0], DT_CENTER);
+                    let play = if m.playing { "\u{E769}" } else { "\u{E768}" };
+                    for (g, x) in [("\u{E892}", IW / 2.0 - 100.0), (play, IW / 2.0 - 28.0), ("\u{E893}", IW / 2.0 + 44.0)] {
+                        text(g, icons, 22.0, 255, [x, 160.0, 56.0, 48.0], DT_CENTER);
+                    }
+                }
+                2 => {
+                    text("Open notification center", font, 15.0, 255, [24.0, 70.0, IW - 48.0, 48.0], DT_CENTER);
+                    text("Notification settings", font, 15.0, 255, [24.0, 130.0, IW - 48.0, 48.0], DT_CENTER);
+                    dt(hdc, "Windows doesn't let other apps read your notifications, so these buttons open the real ones.", font, s(13.0), 400, 170,
+                       RECT { left: s(24.0), top: s(196.0), right: s(IW - 24.0), bottom: s(270.0) },
+                       DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+                }
+                _ => {
+                    text("Glass", font, 14.0, 200, [20.0, 62.0, 70.0, 34.0], DT_LEFT);
+                    text("Dark", font, 14.0, 255, [96.0, 62.0, 84.0, 34.0], DT_CENTER);
+                    text("Light", font, 14.0, 255, [188.0, 62.0, 84.0, 34.0], DT_CENTER);
+                    text("Tint", font, 14.0, 200, [20.0, 108.0, 70.0, 34.0], DT_LEFT);
+                    for (i, (label, on)) in toggles.iter().enumerate() {
+                        let (x, y) = (14.0 + (i % 2) as f32 * 262.0, 158.0 + (i / 2) as f32 * 38.0);
+                        if *on {
+                            text("\u{E73E}", icons, 13.0, 255, [x + 8.0, y, 24.0, 34.0], DT_CENTER);
+                        }
+                        text(label, font, 14.0, 255, [x + 38.0, y, 206.0, 34.0], DT_LEFT);
+                    }
+                }
+            }
+        };
+        let tex_body = text_tex(&dev, s(IW), s(IH), &fb);
+
+        if let Some(i) = self.isl.as_mut() {
+            i.tex_pill = tex_pill;
+            i.tex_body = tex_body;
+            i.rebuild = false;
+        }
+    }
+
+    unsafe fn island_render(&self) {
+        let Some(isl) = self.isl.as_ref() else { return };
+        let g = &isl.gfx;
+        let Some(rtv) = g.rtv.clone() else { return };
+        let ctx = &g.ctx;
+        let u = isl.ui;
+        let (pw, ph) = (isl.pw as f32, isl.ph as f32);
+        ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
+        ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: pw, Height: ph, MinDepth: 0.0, MaxDepth: 1.0 }]));
+        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ctx.VSSetShader(&g.vs, None);
+        ctx.PSSetSamplers(0, Some(&[Some(g.samp.clone())]));
+        let bf = [0.0f32; 4];
+        ctx.OMSetBlendState(&g.blend, Some(&bf), 0xffff_ffff);
+        ctx.VSSetConstantBuffers(0, Some(&[Some(g.cb.clone())]));
+        ctx.PSSetConstantBuffers(0, Some(&[Some(g.cb.clone())]));
+
+        let e = isl.open;
+        let (w, h) = (lerp(PILL_W, IW, e) * u, lerp(PILL_H, IH, e) * u);
+        let x = ((pw - w) / 2.0).round();
+        let rad = lerp(13.0, IR, e) * u;
+        let tv = TINT.load(Relaxed);
+        // near-black glass; your tint colour shows through as a dark version of itself
+        let base = if tv != 0 {
+            [((tv >> 16) & 255) as f32 / 255.0 * 0.28, ((tv >> 8) & 255) as f32 / 255.0 * 0.28, (tv & 255) as f32 / 255.0 * 0.28, 0.9]
+        } else {
+            [0.02, 0.02, 0.03, 0.9]
+        };
+        // the glass starts above the screen edge so only the bottom corners look rounded
+        let mut cb = CB {
+            rect: [0.0, 0.0, pw, ph],
+            win: [pw, ph, 0.0, 0.0],
+            body: [x, -rad, w, h + rad],
+            opts: [rad, 0.0, 0.0, -1.0],
+            tint: base,
+        };
+        g.set_cb(&cb);
+        ctx.PSSetShader(&g.ps_glass, None);
+        ctx.PSSetShaderResources(0, Some(&[g.backdrop_srv.clone()]));
+        ctx.Draw(4, 0);
+
+        if e < 0.02 {
+            if let Some(t) = &isl.tex_pill {
+                ctx.PSSetShader(&g.ps_icon, None);
+                cb.rect = [x, 0.0, w, h];
+                g.set_cb(&cb);
+                ctx.PSSetShaderResources(0, Some(&[Some(t.clone())]));
+                ctx.Draw(4, 0);
+            }
+        } else if e > 0.98 {
+            ctx.PSSetShader(&g.ps_pill, None);
+            let pill = |cb: &mut CB, r: [f32; 4], radius: f32, fill: f32, ring: f32| {
+                cb.rect = r;
+                cb.opts = [radius, fill, ring, 0.0];
+                g.set_cb(cb);
+                ctx.Draw(4, 0);
+            };
+            let hits = self.island_hits();
+            for (i, (act, r)) in hits.iter().enumerate() {
+                let hov = isl.hover == Some(i);
+                let rect = rr([r[0] * u, r[1] * u, r[2] * u, r[3] * u]);
+                let (fill, radius) = match act {
+                    IAct::Tab(t) => (if *t == isl.tab { 0.22 } else if hov { 0.12 } else { 0.0 }, 12.0),
+                    IAct::Slider => {
+                        let (tx, tw, mid) = (rect[0] + 10.0 * u, rect[2] - 20.0 * u, rect[1] + rect[3] / 2.0);
+                        let vv = self.vol.0.clamp(0.0, 1.0);
+                        pill(&mut cb, rr([tx, mid - 3.0 * u, tw, 6.0 * u]), 3.0 * u, 0.2, 0.0);
+                        pill(&mut cb, rr([tx, mid - 3.0 * u, tw * vv, 6.0 * u]), 3.0 * u, 0.85, 0.0);
+                        pill(&mut cb, rr([tx + tw * vv - 8.0 * u, mid - 8.0 * u, 16.0 * u, 16.0 * u]), 8.0 * u, 1.0, 0.0);
+                        continue;
+                    }
+                    IAct::Wifi(k) => (if self.nets.get(*k).map_or(false, |n| n.2) { 0.2 } else if hov { 0.12 } else { 0.0 }, 10.0),
+                    IAct::Tint(k) => {
+                        let on = if tv == 0 { *k == 0 } else { *k > 0 && (TINTS[*k].1 | 0x0100_0000) == tv };
+                        if on {
+                            pill(&mut cb, rr([rect[0] - 4.0 * u, rect[1] - 4.0 * u, rect[2] + 8.0 * u, rect[3] + 8.0 * u]), (rect[2] + 8.0 * u) / 2.0, 0.0, 1.0);
+                        }
+                        continue;
+                    }
+                    IAct::Glass(l) => (if *l == self.light { 0.24 } else if hov { 0.16 } else { 0.08 }, 12.0),
+                    IAct::Mute => (if hov { 0.16 } else { 0.08 }, 12.0),
+                    _ => (if hov { 0.2 } else { 0.1 }, 12.0),
+                };
+                pill(&mut cb, rect, radius * u, fill, 0.18);
+            }
+            // text and icons, then the colour swatches on top
+            ctx.PSSetShader(&g.ps_icon, None);
+            let quad = |cb: &mut CB, s: &ID3D11ShaderResourceView, r: [f32; 4]| {
+                cb.rect = r;
+                g.set_cb(cb);
+                ctx.PSSetShaderResources(0, Some(&[Some(s.clone())]));
+                ctx.Draw(4, 0);
+            };
+            if let Some(t) = &isl.tex_body {
+                quad(&mut cb, t, [0.0, 0.0, pw, ph]);
+            }
+            if isl.tab == 3 {
+                for (act, r) in hits.iter() {
+                    if let IAct::Tint(k) = act {
+                        if let Some(Some(t)) = isl.swatches.get(*k) {
+                            quad(&mut cb, t, rr([r[0] * u, r[1] * u, r[2] * u, r[3] * u]));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = g.sc.Present(0, DXGI_PRESENT(0));
+    }
 }
 
 // ---------------------------------------------------------------- window proc
@@ -3965,10 +4828,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let target = match (*p).zone_at(lo(lp), hi(lp)) {
-                Some(Zone::App(i)) => (&(*p).items).get(i).map(|it| it.path.clone()),
-                _ => None,
+            let z = (*p).zone_at(lo(lp), hi(lp));
+            // inside the tray flyout but not on an icon: nothing to show
+            if z.is_none() && matches!((*p).popup, Popup::Tray) && inside(&(*p).layout().popup, lo(lp), hi(lp)) {
+                return LRESULT(0);
+            }
+            let (kind, target) = match z {
+                Some(Zone::App(i)) => (1u8, (&(*p).items).get(i).map(|it| it.path.clone())),
+                Some(Zone::PopupBtn(i)) if matches!((*p).popup, Popup::Tray) => (2u8, (&(*p).tray_apps).get(i).map(|a| a.1.clone())),
+                _ => (0u8, None),
             };
+            (*p).menu_kind = if target.is_some() { kind } else { 0 };
             (*p).menu_target = target;
             (*p).menu_x = lo(lp);
             if matches!((*p).popup, Popup::Menu) {
@@ -4001,6 +4871,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(hwnd, TIMER_FRAME);
             let _ = KillTimer(hwnd, TIMER_SLOW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            APP.store(0, Relaxed); // the island's window proc must not touch the app after this
+            if let Some(i) = (*p).isl.as_ref() {
+                let _ = DestroyWindow(i.hwnd);
+            }
             drop(Box::from_raw(p));
             PostQuitMessage(0);
             LRESULT(0)
@@ -4255,12 +5129,14 @@ unsafe fn run() -> Result<()> {
         top: 0,
         procs: None,
         menu_target: None,
+        menu_kind: 0,
         resizing: false,
         scroll: 0,
         tiles: Vec::new(),
         tray_apps: Vec::new(),
         tray_icons: Vec::new(),
         tray_rx: None,
+        isl: None,
     });
     if !excluded {
         app.gfx.dup = None; // can't hide ourselves from capture -> fall back to the built-in backdrop
@@ -4272,6 +5148,13 @@ unsafe fn run() -> Result<()> {
     log("6 items loaded");
     let ptr = Box::into_raw(app);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+    APP.store(ptr as isize, Relaxed);
+    TINT.store(load_tint(), Relaxed);
+    // the top island is optional: if it can't start, the dock still works
+    match make_island(hinst, mon, (*ptr).base_ui, !(*ptr).puck) {
+        Ok(i) => (*ptr).isl = Some(i),
+        Err(e) => log(&format!("island failed: {e}")),
+    }
 
     if hide {
         (*ptr).apply_taskbar();
