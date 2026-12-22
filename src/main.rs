@@ -2468,7 +2468,7 @@ impl App {
 
         // slide in / out
         let mouse_in = self.mx > -500.0;
-        let want_hide = !self.resizing && !self.shot && self.autohide && !mouse_in && !self.menu_open && !self.dragging && !self.search_active && matches!(self.popup, Popup::None) && now >= self.hide_at;
+        let want_hide = !self.resizing && self.autohide && !mouse_in && !self.menu_open && !self.dragging && !self.search_active && matches!(self.popup, Popup::None) && now >= self.hide_at;
         let target = if want_hide { 1.0 } else { 0.0 };
         let mut anim = self.update_scales(dt);
         let d = target - self.slide;
@@ -3352,17 +3352,31 @@ impl App {
                 right.push((rp.clone(), false, Some(*h)));
             }
         }
-        // open apps keep the order you gave them (new ones join at the end)
-        for (p, _, _) in &right {
-            let key = p.to_lowercase();
-            if !self.run_order.contains(&key) {
-                self.run_order.push(key);
+        // one order for every icon: a newly opened app goes to the right end, then stays where you drag it
+        let was = |k: &str, open: bool| self.items.iter().any(|i| i.path.to_lowercase() == k && i.hwnd.is_some() == open);
+        let mut order = self.run_order.clone();
+        order.retain(|k| left.iter().chain(right.iter()).any(|x| x.0.to_lowercase() == *k));
+        let closed: Vec<String> = left.iter().map(|x| x.0.to_lowercase()).collect();
+        for (i, key) in closed.iter().enumerate() {
+            // just closed (or new): back to its place among the pinned apps
+            if was(key, true) || !order.contains(key) {
+                order.retain(|k| k != key);
+                let after = closed[..i].iter().rev().find_map(|p| order.iter().position(|k| k == p)).map(|p| p + 1);
+                let before = closed[i + 1..].iter().find_map(|p| order.iter().position(|k| k == p));
+                order.insert(after.or(before).unwrap_or(0), key.clone());
             }
         }
-        let order = self.run_order.clone();
-        right.sort_by_key(|(p, _, _)| order.iter().position(|k| *k == p.to_lowercase()).unwrap_or(usize::MAX));
+        for (p, _, _) in &right {
+            let key = p.to_lowercase();
+            if was(&key, false) || !order.contains(&key) {
+                order.retain(|k| *k != key);
+                order.push(key);
+            }
+        }
         let mut list = left;
         list.extend(right);
+        list.sort_by_key(|(p, _, _)| order.iter().position(|k| *k == p.to_lowercase()).unwrap_or(usize::MAX));
+        self.run_order = order;
         list.truncate(MAX_ITEMS);
 
         let same = list.len() == self.items.len()
@@ -3405,11 +3419,11 @@ impl App {
     // ------------------------------------------------ drag to reorder
     unsafe fn drag_move(&mut self, mx: f32) {
         let Some(di) = self.drag_item else { return };
-        let (u, n, lc) = (self.ui, self.items.len(), self.left_count());
+        let (u, n) = (self.ui, self.items.len());
         if di >= n {
             return;
         }
-        let (g0, g1) = if di < lc { (0, lc) } else { (lc, n) };
+        let (g0, g1) = (0, n);
         let lefts = self.app_lefts();
         let half = ICON * u / 2.0;
         let (first, shown, pitch) = self.strip();
@@ -3452,24 +3466,22 @@ impl App {
             return;
         };
         self.dragging = false;
-        let (u, lc, n) = (self.ui, self.left_count(), self.items.len());
+        let (u, n) = (self.ui, self.items.len());
         if di < n {
             let lefts = self.app_lefts();
             self.items[di].dx = self.drag_cx - (lefts[di] + ICON * u / 2.0); // settle into the slot
-            if di < lc {
-                if lc > 1 {
-                    // pinned apps: remember the new order (move next to its new neighbour)
-                    let path = self.items[di].path.to_lowercase();
-                    let anchor = if di + 1 < lc { Some((self.items[di + 1].path.to_lowercase(), 0)) } else if di > 0 { Some((self.items[di - 1].path.to_lowercase(), 1)) } else { None };
-                    let moved = self.pinned.iter().position(|p| p.to_lowercase() == path).map(|k| self.pinned.remove(k));
-                    if let (Some(m), Some((a, off))) = (moved, anchor) {
-                        let pos = self.pinned.iter().position(|p| p.to_lowercase() == a).map(|k| k + off).unwrap_or(self.pinned.len());
-                        self.pinned.insert(pos, m);
-                        save_pinned(&self.pinned);
-                    }
+            self.run_order = self.items.iter().map(|i| i.path.to_lowercase()).collect();
+            if self.items[di].pinned {
+                // remember the new place: next to the nearest pinned neighbour
+                let path = self.items[di].path.to_lowercase();
+                let next = self.items[di + 1..].iter().find(|i| i.pinned).map(|i| (i.path.to_lowercase(), 0));
+                let anchor = next.or_else(|| self.items[..di].iter().rev().find(|i| i.pinned).map(|i| (i.path.to_lowercase(), 1)));
+                let moved = self.pinned.iter().position(|p| p.to_lowercase() == path).map(|k| self.pinned.remove(k));
+                if let (Some(m), Some((a, off))) = (moved, anchor) {
+                    let pos = self.pinned.iter().position(|p| p.to_lowercase() == a).map(|k| k + off).unwrap_or(self.pinned.len());
+                    self.pinned.insert(pos, m);
+                    save_pinned(&self.pinned);
                 }
-            } else {
-                self.run_order = self.items[lc..].iter().map(|i| i.path.to_lowercase()).collect();
             }
         }
         self.dirty = true;
@@ -3558,7 +3570,7 @@ impl App {
             ("Hide Windows taskbar", 6, self.hide_taskbar),
             ("Start with Windows", 7, self.autostart),
             ("Open apps maximized", 10, !data_dir().join("nomax.txt").exists()),
-            ("Screenshot mode", 9, self.shot),
+            ("Show in screenshots/recording", 9, self.shot),
             ("Check for updates", 8, false),
             ("Optimize PC (free RAM)", 12, optimizer_on()),
             (if self.light { "Dark glass" } else { "Light glass" }, 3, false),
@@ -3684,7 +3696,7 @@ impl App {
     }
 
     unsafe fn slow_tick(&mut self) {
-        let fs = !self.shot && self.foreground_fullscreen();
+        let fs = self.foreground_fullscreen();
         if fs && !self.paused {
             self.paused = true;
             PAUSED.store(true, Relaxed);
@@ -3710,7 +3722,7 @@ impl App {
         if !self.hidden {
             self.gfx.ensure_dup();
         }
-        if !self.shot && self.search_active && GetForegroundWindow() != self.hwnd {
+        if self.search_active && GetForegroundWindow() != self.hwnd {
             self.end_search(false); // lost keyboard focus somehow
         }
         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -3886,15 +3898,13 @@ impl App {
             }
             9 => {
                 self.shot = !self.shot;
-                let _ = SetWindowDisplayAffinity(self.hwnd, if self.shot { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
-                self.gfx.frozen = self.shot;
+                let flag = data_dir().join("liveglass.txt");
                 if self.shot {
-                    self.gfx.dup = None; // keep the last frame so the glass doesn't capture itself
+                    let _ = std::fs::remove_file(flag);
                 } else {
-                    self.gfx.ensure_dup();
+                    let _ = std::fs::write(flag, "1");
                 }
-                self.dirty = true;
-                self.wake();
+                self.set_popup(Popup::Message("Saved".into(), "Quit and reopen Marshall Flow to apply.".into()));
             }
             7 => {
                 self.autostart = !self.autostart;
@@ -5862,7 +5872,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            if (*p).search_active && !(*p).shot {
+            if (*p).search_active {
                 (*p).end_search(false);
             }
             LRESULT(0)
@@ -6096,7 +6106,9 @@ unsafe fn run() -> Result<()> {
     )?;
 
     // keep our own window out of the desktop capture (otherwise the glass would see itself)
-    let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
+    // Hiding from capture makes live glass possible, but blanks the dock in screenshots and blocks NVIDIA desktop recording
+    let live = data_dir().join("liveglass.txt").exists();
+    let excluded = live && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
 
     log("2 window made");
     let gfx = Gfx::new(hwnd, win_w as u32, win_h as u32, mon)?;
@@ -6162,7 +6174,7 @@ unsafe fn run() -> Result<()> {
         clock_key: String::new(),
         qs_key: String::new(),
         apps: Vec::new(),
-        shot: false,
+        shot: !excluded,
         base_ui: ui,
         want_w: std::fs::read_to_string(data_dir().join("width.txt")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0.0),
         dock_w: 0.0,
@@ -6199,7 +6211,8 @@ unsafe fn run() -> Result<()> {
         isl: None,
     });
     if !excluded {
-        app.gfx.dup = None; // can't hide ourselves from capture -> fall back to the built-in backdrop
+        app.gfx.dup = None; // visible to capture -> built-in backdrop
+        app.gfx.frozen = true;
     }
     log("4 app built");
     app.build_static();
