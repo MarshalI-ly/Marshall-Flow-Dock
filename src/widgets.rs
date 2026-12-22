@@ -9,18 +9,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const NAMES: [&str; 3] = ["Date widget", "Music widget", "Weather widget"];
-const SIZE: [(i32, i32); 3] = [(300, 130), (320, 130), (240, 130)];
+const SIZE: [(i32, i32); 3] = [(420, 130), (320, 130), (240, 130)];
 const FONTS: [(&str, PCWSTR); 6] = [("Light", w!("Segoe UI Light")), ("Classic", w!("Georgia")), ("Mono", w!("Consolas")), ("Handwritten", w!("Segoe Script")), ("Bold", w!("Impact")), ("Modern", w!("Bahnschrift"))];
 
 #[derive(Clone, Copy)]
 struct W { on: bool, x: i32, y: i32, font: usize, hwnd: isize }
 struct State { w: [W; 3], light: bool, title: String, artist: String, playing: bool, weather: String }
 static S: Mutex<State> = Mutex::new(State {
-    w: [W { on: false, x: 80, y: 80, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 230, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 380, font: 0, hwnd: 0 }],
+    w: [W { on: true, x: 80, y: 80, font: 0, hwnd: 0 }, W { on: true, x: 80, y: 230, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 380, font: 0, hwnd: 0 }],
     light: false, title: String::new(), artist: String::new(), playing: false, weather: String::new(),
 });
 
-fn file() -> std::path::PathBuf { crate::data_dir().join("widgets.txt") }
+fn file() -> std::path::PathBuf { crate::data_dir().join("desktop-widgets.txt") }
 
 fn save() {
     let text: String = S.lock().unwrap().w.iter().map(|w| format!("{} {} {} {}\n", w.on as u8, w.x, w.y, w.font)).collect();
@@ -120,8 +120,7 @@ fn content(i: usize, s: &State) -> Vec<(String, f32, f32)> {
     match i {
         0 => {
             let day = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"][t.wDayOfWeek as usize % 7];
-            let month = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][(t.wMonth.max(1) - 1) as usize % 12];
-            vec![(day.into(), 40.0, 16.0), (format!("{} {month} {}", t.wDay, t.wYear), 20.0, 72.0)]
+            vec![(day.into(), 58.0, 14.0), (format!("{:02}  |  {:02}  |  {}", t.wDay, t.wMonth, t.wYear), 22.0, 90.0)]
         }
         1 => {
             let title = if s.title.is_empty() { "Nothing playing".into() } else { s.title.clone() };
@@ -171,8 +170,14 @@ unsafe fn draw(i: usize, hwnd: HWND, lines: &[(String, f32, f32)], font: usize) 
             let dx = (rad - x as f32 - 0.5).max(x as f32 + 0.5 - (wd as f32 - rad)).max(0.0);
             let dy = (rad - y as f32 - 0.5).max(y as f32 + 0.5 - (ht as f32 - rad)).max(0.0);
             let inside = (rad - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-            let a = (alpha + (255.0 - alpha) * c) * inside;
-            let v = ((bg + (fg - bg) * c) * a / 255.0) as u32;
+            // the date floats with no panel (alpha 1 so it can still be grabbed anywhere)
+            let (a, v) = if i == 0 {
+                let a = (c * 255.0).max(1.0);
+                (a, (fg * a / 255.0) as u32)
+            } else {
+                let a = (alpha + (255.0 - alpha) * c) * inside;
+                (a, ((bg + (fg - bg) * c) * a / 255.0) as u32)
+            };
             *p = ((a as u32) << 24) | (v << 16) | (v << 8) | v;
         }
     }

@@ -4857,11 +4857,8 @@ impl App {
                 for (i, t) in ISL_TOOLS.iter().enumerate() {
                     v.push((t.2, [358.0 + (i % 2) as f32 * 128.0, 56.0 + (i / 2) as f32 * 46.0, 120.0, 38.0]));
                 }
-                for k in 0..nw {
+                for k in 0..3 {
                     v.push((IAct::Widget(k), [14.0 + k as f32 * 128.0, 252.0, 120.0, 74.0]));
-                }
-                if nw < WIDGET_NAMES.len() {
-                    v.push((IAct::AddWidget, [14.0 + nw as f32 * 128.0, 252.0, 120.0, 74.0]));
                 }
             }
             1 => {
@@ -4953,7 +4950,7 @@ impl App {
         let key = format!(
             "{}|{:?}|{}|{}|{}|{}|{:?}|{}{}{}{}{}",
             clock_strings().0, battery(), m.title, m.artist, m.playing, self.nets.len(), self.vol,
-            self.light, self.autohide, self.hide_taskbar, self.autostart, self.locked as u8 + 2 * optimizer_on() as u8
+            self.light, self.autohide, self.hide_taskbar, self.autostart, self.locked as u8 + 2 * optimizer_on() as u8 + 4 * widgets::is_on(0) as u8 + 8 * widgets::is_on(1) as u8 + 16 * widgets::is_on(2) as u8
         );
         if let Some(i) = self.isl.as_mut() {
             if i.key != key {
@@ -5255,22 +5252,8 @@ impl App {
                     i.clips.clear();
                 }
             }
-            IAct::Widget(k) => {
-                if let Some(i) = self.isl.as_mut() {
-                    if k < i.widgets.len() {
-                        i.widgets.remove(k);
-                        save_widgets(&i.widgets);
-                    }
-                }
-            }
-            IAct::AddWidget => {
-                if let Some(i) = self.isl.as_mut() {
-                    if let Some(n) = (0..WIDGET_NAMES.len()).find(|n| !i.widgets.contains(n)) {
-                        i.widgets.push(n);
-                        save_widgets(&i.widgets);
-                    }
-                }
-            }
+            IAct::Widget(k) => widgets::toggle(k),
+            IAct::AddWidget => {}
         }
         if let Some(i) = self.isl.as_mut() {
             i.rebuild = true;
@@ -5346,34 +5329,12 @@ impl App {
                         text(t.0, icons, 16.0, 255, [x + 8.0, y, 28.0, 38.0], DT_CENTER);
                         text(t.1, font, 13.0, 255, [x + 38.0, y, 80.0, 38.0], DT_LEFT);
                     }
-                    // widgets (WIDGET DRAWING: one tile each, 120 x 74 design px at x, 252)
-                    for (k, wi) in widgets.iter().enumerate() {
+                    // desktop widgets: click to put one on the desktop or take it off
+                    for (k, name) in ["Date", "Music", "Weather"].iter().enumerate() {
                         let x = 14.0 + k as f32 * 128.0;
-                        match *wi {
-                            0 => {
-                                dt(hdc, &time, font, s(26.0), 600, 255,
-                                   RECT { left: s(x), top: s((252.0 + 8.0)), right: s(x + 120.0), bottom: s((252.0 + 44.0)) },
-                                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                                text(&date, font, 12.0, 180, [x, (252.0 + 46.0), 120.0, 20.0], DT_CENTER);
-                            }
-                            _ => {
-                                match bat {
-                                    Some((p, plugged)) => {
-                                        text(&bglyph, icons, 22.0, 255, [x, (252.0 + 6.0), 120.0, 32.0], DT_CENTER);
-                                        text(&format!("{p}%"), font, 18.0, 255, [x, (252.0 + 38.0), 120.0, 24.0], DT_CENTER);
-                                        if plugged {
-                                            text("Charging", font, 11.0, 170, [x, (252.0 + 58.0), 120.0, 14.0], DT_CENTER);
-                                        }
-                                    }
-                                    None => text("No battery", font, 13.0, 190, [x, (252.0 + 0.0), 120.0, 74.0], DT_CENTER),
-                                }
-                            }
-                        }
-                    }
-                    if widgets.len() < WIDGET_NAMES.len() {
-                        let x = 14.0 + widgets.len() as f32 * 128.0;
-                        text("+", font, 28.0, 220, [x, (252.0 + 6.0), 120.0, 40.0], DT_CENTER);
-                        text("Add widget", font, 12.0, 180, [x, (252.0 + 46.0), 120.0, 20.0], DT_CENTER);
+                        text(name, font, 17.0, 255, [x, 252.0 + 14.0, 120.0, 28.0], DT_CENTER);
+                        let state = if widgets::is_on(k) { "On desktop \u{2713}" } else { "+ Add to desktop" };
+                        text(state, font, 11.0, 170, [x, 252.0 + 46.0, 120.0, 20.0], DT_CENTER);
                     }
                 }
                 1 => {
