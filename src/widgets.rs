@@ -1,0 +1,253 @@
+// Desktop widgets (clock, music, weather): small layered windows on the main display, behind all apps.
+use std::ffi::c_void;
+use std::sync::Mutex;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const NAMES: [&str; 3] = ["Date widget", "Music widget", "Weather widget"];
+const SIZE: [(i32, i32); 3] = [(300, 130), (320, 130), (240, 130)];
+const FONTS: [(&str, PCWSTR); 6] = [("Light", w!("Segoe UI Light")), ("Classic", w!("Georgia")), ("Mono", w!("Consolas")), ("Handwritten", w!("Segoe Script")), ("Bold", w!("Impact")), ("Modern", w!("Bahnschrift"))];
+
+#[derive(Clone, Copy)]
+struct W { on: bool, x: i32, y: i32, font: usize, hwnd: isize }
+struct State { w: [W; 3], light: bool, title: String, artist: String, playing: bool, weather: String }
+static S: Mutex<State> = Mutex::new(State {
+    w: [W { on: false, x: 80, y: 80, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 230, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 380, font: 0, hwnd: 0 }],
+    light: false, title: String::new(), artist: String::new(), playing: false, weather: String::new(),
+});
+
+fn file() -> std::path::PathBuf { crate::data_dir().join("widgets.txt") }
+
+fn save() {
+    let text: String = S.lock().unwrap().w.iter().map(|w| format!("{} {} {} {}\n", w.on as u8, w.x, w.y, w.font)).collect();
+    let _ = std::fs::write(file(), text);
+}
+
+pub fn is_on(i: usize) -> bool { S.lock().unwrap().w[i].on }
+
+pub fn toggle(i: usize) {
+    { let mut s = S.lock().unwrap(); s.w[i].on = !s.w[i].on; }
+    save();
+}
+
+/// called by the dock: theme colour and what's playing
+pub fn sync(light: bool, title: &str, artist: &str, playing: bool) {
+    let mut s = S.lock().unwrap();
+    s.light = light;
+    s.title = title.to_string();
+    s.artist = artist.to_string();
+    s.playing = playing;
+}
+
+pub fn start() {
+    if let Ok(t) = std::fs::read_to_string(file()) {
+        let mut s = S.lock().unwrap();
+        for (w, l) in s.w.iter_mut().zip(t.lines()) {
+            let v: Vec<i32> = l.split(' ').filter_map(|n| n.parse().ok()).collect();
+            if v.len() == 4 {
+                (w.on, w.x, w.y, w.font) = (v[0] == 1, v[1], v[2], v[3] as usize % FONTS.len());
+            }
+        }
+    }
+    std::thread::spawn(|| loop {
+        if !is_on(2) {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            continue;
+        }
+        let out = crate::curl(&["-s", "-m", "10", "https://wttr.in/?m&format=%t|%C|%l"]);
+        let text = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let ok = text.matches('|').count() == 2;
+        if ok {
+            S.lock().unwrap().weather = text;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(if ok { 1800 } else { 60 }));
+    });
+    std::thread::spawn(|| unsafe { run() });
+}
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
+
+fn scale() -> f32 { unsafe { (GetSystemMetrics(SM_CYSCREEN) as f32 / 1080.0).max(1.0) } }
+
+unsafe fn run() {
+    let Ok(inst) = GetModuleHandleW(None) else { return };
+    let class = w!("MarshallFlowWidget");
+    let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
+    RegisterClassW(&wc);
+    let mut last = [String::new(), String::new(), String::new()];
+    let mut msg = MSG::default();
+    loop {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        for i in 0..3 {
+            let (mut w, key, lines) = {
+                let s = S.lock().unwrap();
+                let lines = content(i, &s);
+                (s.w[i], format!("{}{}{lines:?}", s.light, s.w[i].font), lines)
+            };
+            if w.on && w.hwnd == 0 {
+                // owned by the desktop, so Show Desktop doesn't hide it
+                let desk = FindWindowW(w!("Progman"), None).unwrap_or_default();
+                let Ok(h) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, w.x, w.y, 1, 1, desk, None, inst, None) else { continue };
+                w.hwnd = h.0 as isize;
+                S.lock().unwrap().w[i].hwnd = w.hwnd;
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                last[i].clear();
+            } else if !w.on && w.hwnd != 0 {
+                let _ = DestroyWindow(HWND(w.hwnd as *mut c_void));
+                S.lock().unwrap().w[i].hwnd = 0;
+                continue;
+            }
+            if w.on && last[i] != key {
+                draw(i, HWND(w.hwnd as *mut c_void), &lines, w.font);
+                last[i] = key;
+            }
+        }
+        MsgWaitForMultipleObjects(None, false, 500, QS_ALLINPUT);
+    }
+}
+
+/// (text, size, top)
+fn content(i: usize, s: &State) -> Vec<(String, f32, f32)> {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    match i {
+        0 => {
+            let day = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"][t.wDayOfWeek as usize % 7];
+            let month = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][(t.wMonth.max(1) - 1) as usize % 12];
+            vec![(day.into(), 40.0, 16.0), (format!("{} {month} {}", t.wDay, t.wYear), 20.0, 72.0)]
+        }
+        1 => {
+            let title = if s.title.is_empty() { "Nothing playing".into() } else { s.title.clone() };
+            let play = if s.playing { "\u{2759}\u{2759}" } else { "\u{25B6}" };
+            vec![(title, 20.0, 14.0), (s.artist.clone(), 14.0, 46.0), (format!("\u{25C0}\u{25C0}          {play}          \u{25B6}\u{25B6}"), 20.0, 84.0)]
+        }
+        _ => {
+            let p: Vec<&str> = s.weather.split('|').collect();
+            if p.len() == 3 {
+                vec![(p[0].trim_start_matches('+').into(), 40.0, 10.0), (p[1].into(), 17.0, 68.0), (p[2].trim().into(), 12.0, 98.0)]
+            } else {
+                vec![("Loading weather\u{2026}".into(), 17.0, 48.0)]
+            }
+        }
+    }
+}
+
+/// white text on black gives a coverage mask, which is then tinted over a rounded glass panel
+unsafe fn draw(i: usize, hwnd: HWND, lines: &[(String, f32, f32)], font: usize) {
+    let k = scale();
+    let (wd, ht) = ((SIZE[i].0 as f32 * k) as i32, (SIZE[i].1 as f32 * k) as i32);
+    let dc = CreateCompatibleDC(None);
+    let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: wd, biHeight: -ht, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let Ok(bmp) = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(dc); return };
+    let old = SelectObject(dc, bmp);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, COLORREF(0x00FF_FFFF));
+    for (text, size, top) in lines {
+        let f = CreateFontW(-((size * k) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, FONTS[font].1);
+        let of = SelectObject(dc, f);
+        let mut r = RECT { left: (14.0 * k) as i32, top: (top * k) as i32, right: wd - (14.0 * k) as i32, bottom: ht };
+        let mut t = wide(text);
+        DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, of);
+        let _ = DeleteObject(f);
+    }
+    let _ = GdiFlush();
+    let light = S.lock().unwrap().light;
+    let (bg, fg, alpha) = if light { (235.0, 20.0, 205.0) } else { (22.0, 245.0, 195.0) };
+    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (wd * ht) as usize);
+    let rad = 26.0 * k;
+    for y in 0..ht {
+        for x in 0..wd {
+            let p = &mut px[(y * wd + x) as usize];
+            let c = ((*p >> 8) & 255) as f32 / 255.0;
+            let dx = (rad - x as f32 - 0.5).max(x as f32 + 0.5 - (wd as f32 - rad)).max(0.0);
+            let dy = (rad - y as f32 - 0.5).max(y as f32 + 0.5 - (ht as f32 - rad)).max(0.0);
+            let inside = (rad - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            let a = (alpha + (255.0 - alpha) * c) * inside;
+            let v = ((bg + (fg - bg) * c) * a / 255.0) as u32;
+            *p = ((a as u32) << 24) | (v << 16) | (v << 8) | v;
+        }
+    }
+    let size = SIZE { cx: wd, cy: ht };
+    let zero = POINT::default();
+    let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+    let _ = UpdateLayeredWindow(hwnd, None, None, Some(&size), dc, Some(&zero), COLORREF(0), Some(&blend), ULW_ALPHA);
+    SelectObject(dc, old);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(dc);
+}
+
+fn index(hwnd: HWND) -> Option<usize> { S.lock().unwrap().w.iter().position(|w| w.hwnd == hwnd.0 as isize) }
+
+unsafe fn menu(hwnd: HWND, i: usize) {
+    let Ok(m) = CreatePopupMenu() else { return };
+    let font = S.lock().unwrap().w[i].font;
+    for (n, f) in FONTS.iter().enumerate() {
+        let t: Vec<u16> = format!("Font: {}\0", f.0).encode_utf16().collect();
+        let _ = AppendMenuW(m, if n == font { MF_CHECKED } else { MF_STRING }, 100 + n, PCWSTR(t.as_ptr()));
+    }
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+    for (n, name) in NAMES.iter().enumerate() {
+        let t: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+        let _ = AppendMenuW(m, if is_on(n) { MF_CHECKED } else { MF_STRING }, 200 + n, PCWSTR(t.as_ptr()));
+    }
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let _ = SetForegroundWindow(hwnd);
+    let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, None).0 as usize;
+    let _ = DestroyMenu(m);
+    if (100..100 + FONTS.len()).contains(&c) {
+        S.lock().unwrap().w[i].font = c - 100;
+        save();
+    } else if (200..203).contains(&c) {
+        toggle(c - 200);
+    }
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let k = scale();
+    match msg {
+        // drag from anywhere except the music buttons
+        WM_NCHITTEST => {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32 - r.top;
+            if index(hwnd) == Some(1) && y > (78.0 * k) as i32 { LRESULT(HTCLIENT as isize) } else { LRESULT(HTCAPTION as isize) }
+        }
+        WM_LBUTTONUP => {
+            let x = (lp.0 & 0xFFFF) as i16 as f32 / k;
+            let key: u8 = if x < 120.0 { 0xB1 } else if x > 200.0 { 0xB0 } else { 0xB3 };
+            keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+            LRESULT(0)
+        }
+        WM_NCRBUTTONUP | WM_RBUTTONUP => {
+            if let Some(i) = index(hwnd) {
+                menu(hwnd, i);
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            if let Some(i) = index(hwnd) {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                // main display only
+                let x = r.left.clamp(0, (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)).max(0));
+                let y = r.top.clamp(0, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)).max(0));
+                let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                { let mut s = S.lock().unwrap(); s.w[i].x = x; s.w[i].y = y; }
+                save();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

@@ -4,6 +4,8 @@
 // + one textured quad per icon.  No WebView, no GDI painting.
 #![windows_subsystem = "windows"]
 
+mod widgets;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -3573,6 +3575,9 @@ impl App {
             ("Show in screenshots/recording", 9, self.shot),
             ("Check for updates", 8, false),
             ("Optimize PC (free RAM)", 12, optimizer_on()),
+            ("Date widget", 30, widgets::is_on(0)),
+            ("Music widget", 31, widgets::is_on(1)),
+            ("Weather widget", 32, widgets::is_on(2)),
             (if self.light { "Dark glass" } else { "Light glass" }, 3, false),
             ("Quit Marshall Flow", 4, false),
         ]);
@@ -3696,6 +3701,9 @@ impl App {
     }
 
     unsafe fn slow_tick(&mut self) {
+        if let Ok(m) = self.media.lock() {
+            widgets::sync(self.light, &m.title, &m.artist, m.playing);
+        }
         let fs = self.foreground_fullscreen();
         if fs && !self.paused {
             self.paused = true;
@@ -3896,6 +3904,7 @@ impl App {
                     let _ = std::fs::write(&off, "");
                 }
             }
+            30..=32 => widgets::toggle((cmd - 30) as usize),
             9 => {
                 self.shot = !self.shot;
                 let flag = data_dir().join("liveglass.txt");
@@ -6013,6 +6022,7 @@ fn main() {
         return;
     }
     install_crash_recorder();
+    widgets::start();
     unsafe {
         if let Err(e) = run() {
             msgbox(&format!("Marshall Flow failed to start:\n{e}"));
