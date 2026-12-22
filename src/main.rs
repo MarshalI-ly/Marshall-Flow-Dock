@@ -109,7 +109,57 @@ const PANEL_H: f32 = 424.0;
 const COLS: usize = 6;
 const TILES: usize = 24;
 
-/// Start menu shortcuts: (name, path), sorted by name.
+static UWP: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static UWP_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Store (UWP) apps like WhatsApp have no Start Menu shortcut file, so ask PowerShell for them.
+fn uwp_refresh() {
+    std::thread::spawn(|| {
+        let out = hidden_cmd(
+            "WindowsPowerShell\\v1.0\\powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { $_.Name + '|' + $_.AppID }",
+            ],
+        )
+        .output();
+        let Ok(o) = out else { return };
+        let txt = String::from_utf8_lossy(&o.stdout).to_string();
+        let mut v: Vec<(String, String)> = Vec::new();
+        for line in txt.lines() {
+            let Some((name, id)) = line.trim().rsplit_once('|') else { continue };
+            let (name, id) = (name.trim(), id.trim());
+            if name.is_empty() || !id.contains('!') || name.to_lowercase().contains("uninstall") {
+                continue;
+            }
+            v.push((name.to_string(), format!("shell:AppsFolder\\{id}")));
+        }
+        if let Ok(mut g) = UWP.lock() {
+            *g = v;
+        }
+    });
+}
+
+fn uwp_apps() -> Vec<(String, String)> {
+    let stale = match UWP_AT.lock() {
+        Ok(mut g) => {
+            let st = g.map_or(true, |t| t.elapsed() > Duration::from_secs(600));
+            if st {
+                *g = Some(Instant::now());
+            }
+            st
+        }
+        Err(_) => false,
+    };
+    if stale {
+        uwp_refresh();
+    }
+    UWP.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Start menu shortcuts + Store apps: (name, path), sorted by name.
 fn scan_apps() -> Vec<(String, String)> {
     fn walk(d: &Path, out: &mut Vec<(String, String)>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
@@ -135,6 +185,7 @@ fn scan_apps() -> Vec<(String, String)> {
             walk(&Path::new(&r).join("Microsoft\\Windows\\Start Menu\\Programs"), &mut v);
         }
     }
+    v.extend(uwp_apps());
     v.sort_by_key(|a| a.0.to_lowercase());
     v.dedup_by_key(|a| a.0.to_lowercase());
     v
@@ -621,13 +672,32 @@ unsafe fn icon_pixels(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
 unsafe fn load_icon_pixels(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     let wp = wide(path);
     let mut sfi = SHFILEINFOW::default();
-    let r = SHGetFileInfoW(
-        PCWSTR(wp.as_ptr()),
-        FILE_FLAGS_AND_ATTRIBUTES(0),
-        Some(&mut sfi),
-        size_of::<SHFILEINFOW>() as u32,
-        SHGFI_SYSICONINDEX,
-    );
+    let r = if path.starts_with("shell:") {
+        // Store apps: no file on disk, so go through a shell item id
+        let mut pidl: *mut windows::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(wp.as_ptr()), None::<&windows::Win32::System::Com::IBindCtx>, &mut pidl, 0, None).is_err()
+            || pidl.is_null()
+        {
+            return None;
+        }
+        let r = SHGetFileInfoW(
+            PCWSTR(pidl as *const u16),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX | SHGFI_PIDL,
+        );
+        windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const c_void));
+        r
+    } else {
+        SHGetFileInfoW(
+            PCWSTR(wp.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        )
+    };
     if r == 0 {
         return None;
     }
@@ -900,6 +970,9 @@ struct Gfx {
     has_bd: bool,
     out1: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
+    /// second window (the top island) that gets its backdrop cut from the same desktop frame: (texture, x, y, w, h)
+    extra: Option<(ID3D11Texture2D, i32, i32, u32, u32)>,
+    extra_ready: bool,
     w: u32,
     h: u32,
 }
@@ -1070,6 +1143,71 @@ impl Gfx {
             has_bd: false,
             out1,
             dup,
+            extra: None,
+            extra_ready: false,
+            w,
+            h,
+        };
+        g.make_targets()?;
+        Ok(g)
+    }
+
+    /// another window on the same device (shares shaders and the desktop capture)
+    unsafe fn new_shared(&self, hwnd: HWND, w: u32, h: u32) -> Result<Gfx> {
+        let dxgi: IDXGIDevice = self.dev.cast()?;
+        let fac2: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: BOOL(0),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let sc = fac2.CreateSwapChainForComposition(&self.dev, &desc, None::<&IDXGIOutput>)?;
+        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+        let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+        let visual = dcomp.CreateVisual()?;
+        visual.SetContent(&sc)?;
+        target.SetRoot(&visual)?;
+        dcomp.Commit()?;
+        let bdesc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<CB>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cb: Option<ID3D11Buffer> = None;
+        self.dev.CreateBuffer(&bdesc, None, Some(&mut cb))?;
+        let mut g = Gfx {
+            dev: self.dev.clone(),
+            ctx: self.ctx.clone(),
+            sc,
+            rtv: None,
+            _dcomp: dcomp,
+            _target: target,
+            _visual: visual,
+            vs: self.vs.clone(),
+            ps_glass: self.ps_glass.clone(),
+            ps_icon: self.ps_icon.clone(),
+            ps_pill: self.ps_pill.clone(),
+            need_frame: true,
+            frozen: true,
+            cb: cb.unwrap(),
+            samp: self.samp.clone(),
+            blend: self.blend.clone(),
+            backdrop: None,
+            backdrop_srv: None,
+            has_bd: false,
+            out1: self.out1.clone(),
+            dup: None,
+            extra: None,
+            extra_ready: false,
             w,
             h,
         };
@@ -1144,6 +1282,18 @@ impl Gfx {
                                 back: 1,
                             };
                             self.ctx.CopySubresourceRegion(bd, 0, 0, 0, 0, &tex, 0, Some(&b));
+                            if let Some((et, ex, ey, ew, eh)) = self.extra.as_ref() {
+                                let b2 = D3D11_BOX {
+                                    left: (*ex).max(0) as u32,
+                                    top: (*ey).max(0) as u32,
+                                    front: 0,
+                                    right: (*ex).max(0) as u32 + *ew,
+                                    bottom: (*ey).max(0) as u32 + *eh,
+                                    back: 1,
+                                };
+                                self.ctx.CopySubresourceRegion(et, 0, 0, 0, 0, &tex, 0, Some(&b2));
+                                self.extra_ready = true;
+                            }
                             changed = true;
                         }
                     }
@@ -1780,7 +1930,7 @@ impl App {
             Popup::Sound => qs[0] + qs[2] * 1.5 / self.qs_n as f32,
             Popup::Menu => self.menu_x,
             Popup::Tray => tray[0] + tray[2] / 2.0,
-            _ => search[0] + search[2] / 2.0,
+            _ => self.win_w as f32 / 2.0,
         };
         // clamp() panics when min > max (happens when the window is the tiny locked button), so keep min <= max
         let px_max = (self.win_w as f32 - pw - MARGIN_X * u / 2.0).max(0.0);
@@ -1989,20 +2139,42 @@ impl App {
             self.dirty = true;
         }
         let hidden = self.slide >= 0.999;
+        // the top island borrows this capture while it is open
+        let isl_live = self.gfx.extra.is_some() && self.isl.as_ref().map_or(false, |i| i.shown && (i.open > 0.0 || i.want));
+        let isl_start = isl_live && self.isl.as_ref().map_or(false, |i| !i.cap);
+        if let Some(i) = self.isl.as_mut() {
+            i.cap = isl_live;
+        }
+        if isl_start {
+            self.gfx.dup = None; // fresh capture -> first frame arrives straight away
+            self.gfx.ensure_dup();
+        }
         if hidden != self.hidden {
             self.hidden = hidden;
             self.dirty = true;
             if hidden {
-                self.gfx.dup = None; // stop capturing the desktop while the dock is away
+                if !isl_live {
+                    self.gfx.dup = None; // stop capturing the desktop while the dock is away
+                }
             } else {
                 self.gfx.ensure_dup();
             }
         }
+        if isl_live {
+            self.gfx.ensure_dup();
+        } else if self.hidden && self.gfx.dup.is_some() {
+            self.gfx.dup = None;
+        }
 
         let mut bd = false;
-        if !self.hidden {
+        if !self.hidden || isl_live {
             let (ox, oy) = (self.win_x() - self.mon.left, self.win_y() - self.mon.top);
             bd = self.gfx.poll_backdrop(ox, oy);
+        }
+        if bd && isl_live {
+            if let Some(i) = self.isl.as_mut() {
+                i.dirty = true;
+            }
         }
         if anim || bd || self.dirty {
             self.dirty = false;
@@ -2013,7 +2185,7 @@ impl App {
         let popup_open = !matches!(self.popup, Popup::None);
         let mode = if self.hidden { 0 } else if want_fast { 2 } else if popup_open { 3 } else { 1 };
         self.update_region(mode);
-        let ms = if want_fast { 16 } else if fly { 30 } else if self.hidden { 250 } else { 100 };
+        let ms = if want_fast { 16 } else if fly || isl_live { 30 } else if self.hidden { 250 } else { 100 };
         self.set_interval(ms);
     }
 
@@ -2723,7 +2895,7 @@ impl App {
         let mut left: Vec<(String, bool, Option<HWND>)> = Vec::new();
         let mut right: Vec<(String, bool, Option<HWND>)> = Vec::new();
         for p in self.pinned.clone() {
-            if !Path::new(&p).exists() {
+            if !p.starts_with("shell:") && !Path::new(&p).exists() {
                 continue;
             }
             let key = p.to_lowercase();
@@ -3869,6 +4041,7 @@ struct Island {
     interval: u32,
     rgn: (i32, i32),
     shown: bool,
+    cap: bool,
     key: String,
     tex_pill: Option<ID3D11ShaderResourceView>,
     tex_body: Option<ID3D11ShaderResourceView>,
@@ -3894,7 +4067,7 @@ fn circle_px(rgb: u32, d: usize) -> Vec<u8> {
     px
 }
 
-unsafe fn make_island(hinst: HINSTANCE, mon: RECT, ui: f32, shown: bool) -> Result<Island> {
+unsafe fn make_island(hinst: HINSTANCE, mon: RECT, ui: f32, shown: bool, parent: &Gfx) -> Result<Island> {
     let class = w!("MarshallFlowIsland");
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -3924,9 +4097,8 @@ unsafe fn make_island(hinst: HINSTANCE, mon: RECT, ui: f32, shown: bool) -> Resu
         hinst,
         None,
     )?;
-    let mut gfx = Gfx::new(hwnd, pw as u32, ph as u32, mon)?;
-    gfx.dup = None; // the island is near-black glass, it never needs the desktop capture
-    gfx.frozen = true;
+    // same glass as the dock: shares its device, and gets its backdrop from the dock's desktop capture
+    let gfx = parent.new_shared(hwnd, pw as u32, ph as u32)?;
     let d = s(30.0).max(8) as usize;
     let dev = gfx.dev.clone();
     let swatches: Vec<Option<ID3D11ShaderResourceView>> =
@@ -3959,6 +4131,7 @@ unsafe fn make_island(hinst: HINSTANCE, mon: RECT, ui: f32, shown: bool) -> Resu
         interval: 50,
         rgn: (rw, rh),
         shown,
+        cap: false,
         key: String::new(),
         tex_pill: None,
         tex_body: None,
@@ -4452,19 +4625,13 @@ impl App {
         let x = ((pw - w) / 2.0).round();
         let rad = lerp(13.0, IR, e) * u;
         let tv = TINT.load(Relaxed);
-        // near-black glass; your tint colour shows through as a dark version of itself
-        let base = if tv != 0 {
-            [((tv >> 16) & 255) as f32 / 255.0 * 0.28, ((tv >> 8) & 255) as f32 / 255.0 * 0.28, (tv & 255) as f32 / 255.0 * 0.28, 0.9]
-        } else {
-            [0.02, 0.02, 0.03, 0.9]
-        };
         // the glass starts above the screen edge so only the bottom corners look rounded
         let mut cb = CB {
             rect: [0.0, 0.0, pw, ph],
             win: [pw, ph, 0.0, 0.0],
             body: [x, -rad, w, h + rad],
-            opts: [rad, 0.0, 0.0, -1.0],
-            tint: base,
+            opts: [rad, if self.light { 1.0 } else { 0.0 }, if self.gfx.extra_ready { 1.0 } else { 0.0 }, -1.0],
+            tint: user_tint(),
         };
         g.set_cb(&cb);
         ctx.PSSetShader(&g.ps_glass, None);
@@ -5151,8 +5318,15 @@ unsafe fn run() -> Result<()> {
     APP.store(ptr as isize, Relaxed);
     TINT.store(load_tint(), Relaxed);
     // the top island is optional: if it can't start, the dock still works
-    match make_island(hinst, mon, (*ptr).base_ui, !(*ptr).puck) {
-        Ok(i) => (*ptr).isl = Some(i),
+    match make_island(hinst, mon, (*ptr).base_ui, !(*ptr).puck, &(*ptr).gfx) {
+        Ok(i) => {
+            if excluded && SetWindowDisplayAffinity(i.hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
+                if let Some(t) = i.gfx.backdrop.clone() {
+                    (*ptr).gfx.extra = Some((t, i.wx - mon.left, 0, i.pw as u32, i.ph as u32));
+                }
+            }
+            (*ptr).isl = Some(i);
+        }
         Err(e) => log(&format!("island failed: {e}")),
     }
 
