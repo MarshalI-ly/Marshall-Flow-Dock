@@ -82,8 +82,8 @@ const APPS_X: f32 = PAD + SEARCH_W + SEP_W; // where the app icons start inside 
 const OFF: [f32; 4] = [-9999.0, 0.0, 1.0, 1.0]; // parking spot for widgets that moved to the top island
 
 // top island (the notch that slides down)
-const IW: f32 = 540.0; // expanded size (design px)
-const IH: f32 = 300.0;
+const IW: f32 = 620.0; // expanded size (design px)
+const IH: f32 = 340.0;
 const PILL_W: f32 = 150.0; // collapsed size
 const PILL_H: f32 = 30.0;
 const IR: f32 = 26.0;
@@ -311,7 +311,21 @@ float4 ps_glass(VSO i) : SV_Target {
     }
 
     // user colour (Settings > Tint)
-    col = lerp(col, tint.rgb, tint.a);
+    {
+        float gy = saturate(lp.y / hs.y * 0.5 + 0.5);   // 0 = top edge, 1 = bottom edge
+        float3 tc;
+        float ta;
+        if (opts.y > 0.5) {
+            // light glass: soft, light shades of the colour
+            tc = lerp(tint.rgb, float3(1.0, 1.0, 1.0), 0.50 - 0.25 * gy);
+            ta = tint.a * 1.1;
+        } else {
+            // dark glass: deep, dark shades of the colour (darker towards the bottom)
+            tc = tint.rgb * (0.75 - 0.40 * gy);
+            ta = tint.a * 1.6;
+        }
+        col = lerp(col, tc, saturate(ta));
+    }
 
     // soft top sheen + hover glow that follows the mouse
     float vy = saturate(lp.y / hs.y * 0.5 + 0.5);
@@ -4019,6 +4033,122 @@ enum IAct {
     Cmd(u32),
     Tint(usize),
     Glass(bool),
+    Keys(&'static [u8]),
+    Card,
+    Clip(usize),
+    ClipClear,
+    Widget(usize),
+    AddWidget,
+}
+
+/// quick tools on the Home tab: (icon, label, action)
+const ISL_TOOLS: [(&str, &str, IAct); 8] = [
+    ("\u{E722}", "Screenshot", IAct::Keys(&[0x5B, 0x10, 0x53])),
+    ("\u{E740}", "Full screen", IAct::Keys(&[0x5B, 0x2C])),
+    ("\u{E714}", "Record", IAct::Keys(&[0x5B, 0x12, 0x52])),
+    ("\u{E76E}", "Emoji", IAct::Keys(&[0x5B, 0xBE])),
+    ("\u{E8EF}", "Calculator", IAct::Open("calc.exe")),
+    ("\u{E9D9}", "Task Manager", IAct::Open("taskmgr.exe")),
+    ("\u{E70F}", "Notepad", IAct::Open("notepad.exe")),
+    ("\u{E713}", "Settings", IAct::Open("ms-settings:")),
+];
+
+/// widgets you can put on the Home strip. To add your own: add a name here, then draw it in island_build (search "WIDGET DRAWING")
+const WIDGET_NAMES: [&str; 2] = ["Clock", "Battery"];
+
+fn load_widgets() -> Vec<usize> {
+    let mut v: Vec<usize> = Vec::new();
+    if let Ok(t) = std::fs::read_to_string(data_dir().join("widgets.txt")) {
+        for p in t.split(',') {
+            if let Ok(n) = p.trim().parse::<usize>() {
+                if n < WIDGET_NAMES.len() && !v.contains(&n) {
+                    v.push(n);
+                }
+            }
+        }
+    }
+    v
+}
+
+fn save_widgets(w: &[usize]) {
+    let t: Vec<String> = w.iter().map(|n| n.to_string()).collect();
+    let _ = std::fs::write(data_dir().join("widgets.txt"), t.join(","));
+}
+
+fn send_keys(keys: &[u8]) {
+    unsafe {
+        for k in keys {
+            keybd_event(*k, 0, KEYBD_EVENT_FLAGS(0), 0);
+        }
+        for k in keys.iter().rev() {
+            keybd_event(*k, 0, KEYEVENTF_KEYUP, 0);
+        }
+    }
+}
+
+// clipboard history (plain Win32, declared by hand so no extra crate features are needed)
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(h: *mut c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(fmt: u32) -> isize;
+    fn SetClipboardData(fmt: u32, h: isize) -> isize;
+    fn GetClipboardSequenceNumber() -> u32;
+    fn RegisterClipboardFormatW(name: PCWSTR) -> u32;
+    fn IsClipboardFormatAvailable(fmt: u32) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
+    fn GlobalLock(h: isize) -> *mut c_void;
+    fn GlobalUnlock(h: isize) -> i32;
+}
+
+/// Err = clipboard busy (try again later), Ok(None) = no text / private / too long
+unsafe fn clip_read() -> std::result::Result<Option<String>, ()> {
+    if OpenClipboard(std::ptr::null_mut()) == 0 {
+        return Err(());
+    }
+    let mut out = None;
+    let private = IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))) != 0;
+    if !private {
+        let h = GetClipboardData(13); // CF_UNICODETEXT
+        if h != 0 {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let mut n = 0usize;
+                while n < 1_000_000 && *p.add(n) != 0 {
+                    n += 1;
+                }
+                if n < 2000 {
+                    out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                }
+                GlobalUnlock(h);
+            }
+        }
+    }
+    CloseClipboard();
+    Ok(out)
+}
+
+unsafe fn clip_write(owner: HWND, text: &str) {
+    let wtxt: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let h = GlobalAlloc(0x0002, wtxt.len() * 2); // GMEM_MOVEABLE
+    if h == 0 {
+        return;
+    }
+    let p = GlobalLock(h) as *mut u16;
+    if p.is_null() {
+        return;
+    }
+    std::ptr::copy_nonoverlapping(wtxt.as_ptr(), p, wtxt.len());
+    GlobalUnlock(h);
+    if OpenClipboard(owner.0) != 0 {
+        EmptyClipboard();
+        SetClipboardData(13, h);
+        CloseClipboard();
+    }
 }
 
 /// commands shown as toggles in Settings (same numbers as the right-click menu)
@@ -4046,6 +4176,9 @@ struct Island {
     rgn: (i32, i32),
     shown: bool,
     cap: bool,
+    clips: Vec<String>,
+    clip_seq: u32,
+    widgets: Vec<usize>,
     key: String,
     tex_pill: Option<ID3D11ShaderResourceView>,
     tex_body: Option<ID3D11ShaderResourceView>,
@@ -4136,6 +4269,9 @@ unsafe fn make_island(hinst: HINSTANCE, mon: RECT, ui: f32, shown: bool, parent:
         rgn: (rw, rh),
         shown,
         cap: false,
+        clips: Vec::new(),
+        clip_seq: 0,
+        widgets: load_widgets(),
         key: String::new(),
         tex_pill: None,
         tex_body: None,
@@ -4183,30 +4319,60 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 impl App {
-    /// clickable things in the open panel, in design px inside the panel (same list is used for drawing and clicking)
+    /// clickable things in the open panel, in design px inside the panel (same list is used for drawing and clicking).
+    /// Later entries sit on top of earlier ones.
     fn island_hits(&self) -> Vec<(IAct, [f32; 4])> {
-        let tab = self.isl.as_ref().map_or(0, |i| i.tab);
+        let (tab, nw, nc) = match self.isl.as_ref() {
+            Some(i) => (i.tab, i.widgets.len(), i.clips.len().min(7)),
+            None => (0, 0, 0),
+        };
         let mut v: Vec<(IAct, [f32; 4])> = Vec::new();
-        for i in 0..4 {
+        for i in 0..5 {
             v.push((IAct::Tab(i), [14.0 + i as f32 * 52.0, 10.0, 46.0, 34.0]));
         }
         match tab {
             0 => {
-                v.push((IAct::Mute, [14.0, 64.0, 44.0, 36.0]));
-                v.push((IAct::Slider, [66.0, 64.0, 360.0, 36.0]));
-                for i in 0..self.nets.len().min(3) {
-                    v.push((IAct::Wifi(i), [14.0, 128.0 + i as f32 * 34.0, IW - 28.0, 32.0]));
+                // music card + volume on the left, tools on the right, widgets underneath
+                v.push((IAct::Card, [14.0, 56.0, 330.0, 140.0]));
+                v.push((IAct::Card, [26.0, 68.0, 64.0, 64.0]));
+                v.push((IAct::Media(MediaCmd::Prev), [100.0, 146.0, 44.0, 40.0]));
+                v.push((IAct::Media(MediaCmd::Toggle), [150.0, 146.0, 52.0, 40.0]));
+                v.push((IAct::Media(MediaCmd::Next), [208.0, 146.0, 44.0, 40.0]));
+                v.push((IAct::Mute, [14.0, 204.0, 44.0, 36.0]));
+                v.push((IAct::Slider, [64.0, 204.0, 230.0, 36.0]));
+                for (i, t) in ISL_TOOLS.iter().enumerate() {
+                    v.push((t.2, [358.0 + (i % 2) as f32 * 128.0, 56.0 + (i / 2) as f32 * 46.0, 120.0, 38.0]));
                 }
-                v.push((IAct::Open("ms-settings:bluetooth"), [14.0, 244.0, 160.0, 40.0]));
-                v.push((IAct::Open("ms-settings:network-wifi"), [184.0, 244.0, 160.0, 40.0]));
-                v.push((IAct::Open("ms-settings:sound"), [354.0, 244.0, 172.0, 40.0]));
+                for k in 0..nw {
+                    v.push((IAct::Widget(k), [14.0 + k as f32 * 128.0, 252.0, 120.0, 74.0]));
+                }
+                if nw < WIDGET_NAMES.len() {
+                    v.push((IAct::AddWidget, [14.0 + nw as f32 * 128.0, 252.0, 120.0, 74.0]));
+                }
             }
             1 => {
-                v.push((IAct::Media(MediaCmd::Prev), [IW / 2.0 - 100.0, 160.0, 56.0, 48.0]));
-                v.push((IAct::Media(MediaCmd::Toggle), [IW / 2.0 - 28.0, 160.0, 56.0, 48.0]));
-                v.push((IAct::Media(MediaCmd::Next), [IW / 2.0 + 44.0, 160.0, 56.0, 48.0]));
+                for i in 0..nc {
+                    v.push((IAct::Clip(i), [14.0, 56.0 + i as f32 * 34.0, IW - 28.0, 30.0]));
+                }
+                v.push((IAct::ClipClear, [14.0, 300.0, 120.0, 28.0]));
             }
             2 => {
+                let tiles: [IAct; 6] = [
+                    IAct::Open("ms-settings:network-wifi"),
+                    IAct::Open("ms-settings:bluetooth"),
+                    IAct::Open("ms-settings:network-airplanemode"),
+                    IAct::Open("ms-settings:easeofaccess"),
+                    IAct::Keys(&[0x5B, 0x11, 0x4C]),
+                    IAct::Open("ms-settings:nightlight"),
+                ];
+                for (k, a) in tiles.iter().enumerate() {
+                    v.push((*a, [14.0 + (k % 3) as f32 * 200.0, 56.0 + (k / 3) as f32 * 64.0, 192.0, 56.0]));
+                }
+                for i in 0..self.nets.len().min(3) {
+                    v.push((IAct::Wifi(i), [14.0, 212.0 + i as f32 * 34.0, IW - 28.0, 32.0]));
+                }
+            }
+            3 => {
                 v.push((IAct::WinKey(b'N'), [24.0, 70.0, IW - 48.0, 48.0]));
                 v.push((IAct::Open("ms-settings:notifications"), [24.0, 130.0, IW - 48.0, 48.0]));
             }
@@ -4217,7 +4383,7 @@ impl App {
                     v.push((IAct::Tint(k), [96.0 + k as f32 * 40.0, 110.0, 30.0, 30.0]));
                 }
                 for (i, c) in ISL_TOGGLES.iter().enumerate() {
-                    v.push((IAct::Cmd(*c), [14.0 + (i % 2) as f32 * 262.0, 158.0 + (i / 2) as f32 * 38.0, 250.0, 34.0]));
+                    v.push((IAct::Cmd(*c), [14.0 + (i % 2) as f32 * 300.0, 158.0 + (i / 2) as f32 * 38.0, 290.0, 34.0]));
                 }
             }
         }
@@ -4280,6 +4446,30 @@ impl App {
         }
     }
 
+    /// remember what you copy (kept in memory only, never saved to disk)
+    unsafe fn island_clip(&mut self) {
+        let seq = GetClipboardSequenceNumber();
+        let Some(i) = self.isl.as_mut() else { return };
+        if seq == i.clip_seq {
+            return;
+        }
+        match clip_read() {
+            Err(()) => {} // busy right now, try again next tick
+            Ok(r) => {
+                i.clip_seq = seq;
+                if let Some(t) = r {
+                    if !t.trim().is_empty() {
+                        i.clips.retain(|c| *c != t);
+                        i.clips.insert(0, t);
+                        i.clips.truncate(7);
+                        i.rebuild = true;
+                        i.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
     unsafe fn island_tick(&mut self) {
         if self.paused {
             return;
@@ -4288,6 +4478,7 @@ impl App {
             Some(i) if i.shown => {}
             _ => return,
         }
+        self.island_clip();
         let mut c = POINT::default();
         let _ = GetCursorPos(&mut c);
         let now = Instant::now();
@@ -4401,7 +4592,7 @@ impl App {
             return;
         }
         let hits = self.island_hits();
-        let idx = hits.iter().position(|(_, r)| inside(&[r[0] * u, r[1] * u, r[2] * u, r[3] * u], x, y));
+        let idx = hits.iter().rposition(|(_, r)| inside(&[r[0] * u, r[1] * u, r[2] * u, r[3] * u], x, y));
         match kind {
             0 => {
                 if self.isl.as_ref().map_or(false, |i| i.slider) {
@@ -4450,7 +4641,7 @@ impl App {
                     i.tab = t;
                     i.hover = None;
                 }
-                if t == 0 {
+                if t == 0 || t == 2 {
                     self.wifi_scan(None);
                     self.vol = volume();
                 }
@@ -4485,6 +4676,35 @@ impl App {
                     self.on_command(3, None);
                 }
             }
+            IAct::Keys(k) => send_keys(k),
+            IAct::Card => {}
+            IAct::Clip(n) => {
+                let got = self.isl.as_ref().map(|x| (x.hwnd, x.clips.get(n).cloned()));
+                if let Some((h, Some(t))) = got {
+                    clip_write(h, &t);
+                }
+            }
+            IAct::ClipClear => {
+                if let Some(i) = self.isl.as_mut() {
+                    i.clips.clear();
+                }
+            }
+            IAct::Widget(k) => {
+                if let Some(i) = self.isl.as_mut() {
+                    if k < i.widgets.len() {
+                        i.widgets.remove(k);
+                        save_widgets(&i.widgets);
+                    }
+                }
+            }
+            IAct::AddWidget => {
+                if let Some(i) = self.isl.as_mut() {
+                    if let Some(n) = (0..WIDGET_NAMES.len()).find(|n| !i.widgets.contains(n)) {
+                        i.widgets.push(n);
+                        save_widgets(&i.widgets);
+                    }
+                }
+            }
         }
         if let Some(i) = self.isl.as_mut() {
             i.rebuild = true;
@@ -4494,10 +4714,11 @@ impl App {
 
     /// text and glyph textures for the pill and the open panel
     unsafe fn island_build(&mut self) {
-        let (u, dev, tab) = match self.isl.as_ref() {
-            Some(i) => (i.ui, i.gfx.dev.clone(), i.tab),
+        let (u, dev, tab, clips, widgets) = match self.isl.as_ref() {
+            Some(i) => (i.ui, i.gfx.dev.clone(), i.tab, i.clips.clone(), i.widgets.clone()),
             None => return,
         };
+        let (date, bglyph) = (clock_strings().1, battery_glyph().unwrap_or_default());
         let s = |v: f32| (v * u).round() as i32;
         let time = clock_strings().0;
         let bat = battery();
@@ -4537,7 +4758,7 @@ impl App {
             };
             let (font, icons) = (w!("Segoe UI"), w!("Segoe Fluent Icons"));
             // tab bar
-            for (i, g) in ["\u{E701}", "\u{E8D6}", "\u{E7E7}", "\u{E713}"].iter().enumerate() {
+            for (i, g) in ["\u{E80F}", "\u{E8C8}", "\u{E701}", "\u{E7E7}", "\u{E713}"].iter().enumerate() {
                 text(g, icons, 18.0, if i == tab { 255 } else { 175 }, [14.0 + i as f32 * 52.0, 10.0, 46.0, 34.0], DT_CENTER);
             }
             let right = match bat {
@@ -4548,34 +4769,98 @@ impl App {
 
             match tab {
                 0 => {
-                    text(if vol.1 { "\u{E74F}" } else { "\u{E767}" }, icons, 20.0, 255, [14.0, 64.0, 44.0, 36.0], DT_CENTER);
-                    text(&format!("{}%", (vol.0 * 100.0).round()), font, 14.0, 230, [432.0, 64.0, 94.0, 36.0], DT_RIGHT);
-                    text("Wi-Fi", font, 13.0, 170, [20.0, 104.0, 200.0, 22.0], DT_LEFT);
-                    if nets.is_empty() {
-                        text(if busy { "Searching\u{2026}" } else { "No networks found" }, font, 14.0, 200, [24.0, 128.0, 400.0, 32.0], DT_LEFT);
+                    // music card (any app Windows sees playing: Spotify, YouTube, ...)
+                    text("\u{E8D6}", icons, 30.0, 220, [26.0, 68.0, 64.0, 64.0], DT_CENTER);
+                    let (title, artist) = if m.has { (m.title.clone(), m.artist.clone()) } else { ("Nothing playing".to_string(), String::new()) };
+                    dt(hdc, &title, font, s(17.0), 600, 255,
+                       RECT { left: s(100.0), top: s(68.0), right: s(334.0), bottom: s(94.0) },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    text(&artist, font, 13.0, 180, [100.0, 96.0, 234.0, 22.0], DT_LEFT);
+                    let state = if !m.has { "Play something on your PC" } else if m.playing { "Playing" } else { "Paused" };
+                    text(state, font, 12.0, 150, [100.0, 118.0, 234.0, 22.0], DT_LEFT);
+                    let play = if m.playing { "\u{E769}" } else { "\u{E768}" };
+                    for (g, x, wd) in [("\u{E892}", 100.0, 44.0), (play, 150.0, 52.0), ("\u{E893}", 208.0, 44.0)] {
+                        text(g, icons, 20.0, 255, [x, 146.0, wd, 40.0], DT_CENTER);
                     }
-                    for (i, (name, signal, on)) in nets.iter().take(3).enumerate() {
-                        let y = 128.0 + i as f32 * 34.0;
-                        text(name, font, 14.0, 255, [24.0, y, 300.0, 32.0], DT_LEFT);
-                        let r = if *on { "Connected".to_string() } else { format!("{signal}%") };
-                        text(&r, font, 12.0, 190, [340.0, y, 176.0, 32.0], DT_RIGHT);
+                    // volume
+                    text(if vol.1 { "\u{E74F}" } else { "\u{E767}" }, icons, 18.0, 255, [14.0, 204.0, 44.0, 36.0], DT_CENTER);
+                    text(&format!("{}%", (vol.0 * 100.0).round()), font, 13.0, 230, [296.0, 204.0, 48.0, 36.0], DT_RIGHT);
+                    // tools
+                    for (i, t) in ISL_TOOLS.iter().enumerate() {
+                        let (x, y) = (358.0 + (i % 2) as f32 * 128.0, 56.0 + (i / 2) as f32 * 46.0);
+                        text(t.0, icons, 16.0, 255, [x + 8.0, y, 28.0, 38.0], DT_CENTER);
+                        text(t.1, font, 13.0, 255, [x + 38.0, y, 80.0, 38.0], DT_LEFT);
                     }
-                    for (label, x, wd) in [("Bluetooth", 14.0, 160.0), ("Network", 184.0, 160.0), ("Sound", 354.0, 172.0)] {
-                        text(label, font, 14.0, 255, [x, 244.0, wd, 40.0], DT_CENTER);
+                    // widgets (WIDGET DRAWING: one tile each, 120 x 74 design px at x, 252)
+                    for (k, wi) in widgets.iter().enumerate() {
+                        let x = 14.0 + k as f32 * 128.0;
+                        match *wi {
+                            0 => {
+                                dt(hdc, &time, font, s(26.0), 600, 255,
+                                   RECT { left: s(x), top: s((252.0 + 8.0)), right: s(x + 120.0), bottom: s((252.0 + 44.0)) },
+                                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                                text(&date, font, 12.0, 180, [x, (252.0 + 46.0), 120.0, 20.0], DT_CENTER);
+                            }
+                            _ => {
+                                match bat {
+                                    Some((p, plugged)) => {
+                                        text(&bglyph, icons, 22.0, 255, [x, (252.0 + 6.0), 120.0, 32.0], DT_CENTER);
+                                        text(&format!("{p}%"), font, 18.0, 255, [x, (252.0 + 38.0), 120.0, 24.0], DT_CENTER);
+                                        if plugged {
+                                            text("Charging", font, 11.0, 170, [x, (252.0 + 58.0), 120.0, 14.0], DT_CENTER);
+                                        }
+                                    }
+                                    None => text("No battery", font, 13.0, 190, [x, (252.0 + 0.0), 120.0, 74.0], DT_CENTER),
+                                }
+                            }
+                        }
+                    }
+                    if widgets.len() < WIDGET_NAMES.len() {
+                        let x = 14.0 + widgets.len() as f32 * 128.0;
+                        text("+", font, 28.0, 220, [x, (252.0 + 6.0), 120.0, 40.0], DT_CENTER);
+                        text("Add widget", font, 12.0, 180, [x, (252.0 + 46.0), 120.0, 20.0], DT_CENTER);
                     }
                 }
                 1 => {
-                    let (title, artist) = if m.has { (m.title.clone(), m.artist.clone()) } else { ("Nothing playing".to_string(), String::new()) };
-                    dt(hdc, &title, font, s(22.0), 600, 255,
-                       RECT { left: s(24.0), top: s(72.0), right: s(IW - 24.0), bottom: s(106.0) },
-                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                    text(&artist, font, 15.0, 180, [24.0, 108.0, IW - 48.0, 26.0], DT_CENTER);
-                    let play = if m.playing { "\u{E769}" } else { "\u{E768}" };
-                    for (g, x) in [("\u{E892}", IW / 2.0 - 100.0), (play, IW / 2.0 - 28.0), ("\u{E893}", IW / 2.0 + 44.0)] {
-                        text(g, icons, 22.0, 255, [x, 160.0, 56.0, 48.0], DT_CENTER);
+                    if clips.is_empty() {
+                        text("Copy some text and it will show up here", font, 14.0, 190, [24.0, 56.0, IW - 48.0, 34.0], DT_LEFT);
                     }
+                    for (i, c) in clips.iter().take(7).enumerate() {
+                        let one: String = c.chars().map(|ch| if ch == '\r' || ch == '\n' || ch == '\t' { ' ' } else { ch }).collect();
+                        text(one.trim(), font, 14.0, 255, [26.0, 56.0 + i as f32 * 34.0, IW - 52.0, 30.0], DT_LEFT);
+                    }
+                    text("Clear all", font, 13.0, 255, [14.0, 300.0, 120.0, 28.0], DT_CENTER);
+                    text("Click an item to copy it again. Kept in memory only.", font, 12.0, 150, [150.0, 300.0, IW - 164.0, 28.0], DT_RIGHT);
                 }
                 2 => {
+                    let connected = nets.iter().find(|n| n.2).map(|n| n.0.clone());
+                    let tiles: [(&str, String, &str); 6] = [
+                        ("\u{E701}", "Wi-Fi".to_string(), ""),
+                        ("\u{E702}", "Bluetooth".to_string(), "Open settings"),
+                        ("\u{E709}", "Flight mode".to_string(), "Open settings"),
+                        ("\u{E776}", "Accessibility".to_string(), "Open settings"),
+                        ("\u{E7F0}", "Live captions".to_string(), "Win+Ctrl+L"),
+                        ("\u{E706}", "Night light".to_string(), "Open settings"),
+                    ];
+                    for (k, (g, label, sub)) in tiles.iter().enumerate() {
+                        let (x, y) = (14.0 + (k % 3) as f32 * 200.0, 56.0 + (k / 3) as f32 * 64.0);
+                        text(g, icons, 20.0, 255, [x + 8.0, y, 38.0, 56.0], DT_CENTER);
+                        text(label, font, 14.0, 255, [x + 50.0, y + 8.0, 138.0, 22.0], DT_LEFT);
+                        let sub_text = if k == 0 { connected.clone().unwrap_or_else(|| "Not connected".to_string()) } else { sub.to_string() };
+                        text(&sub_text, font, 11.0, 175, [x + 50.0, y + 30.0, 138.0, 18.0], DT_LEFT);
+                    }
+                    text("Wi-Fi networks", font, 13.0, 170, [20.0, 188.0, 200.0, 22.0], DT_LEFT);
+                    if nets.is_empty() {
+                        text(if busy { "Searching\u{2026}" } else { "No networks found" }, font, 14.0, 200, [24.0, 212.0, 400.0, 32.0], DT_LEFT);
+                    }
+                    for (i, (name, signal, on)) in nets.iter().take(3).enumerate() {
+                        let y = 212.0 + i as f32 * 34.0;
+                        text(name, font, 14.0, 255, [24.0, y, 380.0, 32.0], DT_LEFT);
+                        let r = if *on { "Connected".to_string() } else { format!("{signal}%") };
+                        text(&r, font, 12.0, 190, [420.0, y, IW - 440.0, 32.0], DT_RIGHT);
+                    }
+                }
+                3 => {
                     text("Open notification center", font, 15.0, 255, [24.0, 70.0, IW - 48.0, 48.0], DT_CENTER);
                     text("Notification settings", font, 15.0, 255, [24.0, 130.0, IW - 48.0, 48.0], DT_CENTER);
                     dt(hdc, "Windows doesn't let other apps read your notifications, so these buttons open the real ones.", font, s(13.0), 400, 170,
@@ -4586,13 +4871,13 @@ impl App {
                     text("Glass", font, 14.0, 200, [20.0, 62.0, 70.0, 34.0], DT_LEFT);
                     text("Dark", font, 14.0, 255, [96.0, 62.0, 84.0, 34.0], DT_CENTER);
                     text("Light", font, 14.0, 255, [188.0, 62.0, 84.0, 34.0], DT_CENTER);
-                    text("Tint", font, 14.0, 200, [20.0, 108.0, 70.0, 34.0], DT_LEFT);
+                    text("Colour", font, 14.0, 200, [20.0, 108.0, 70.0, 34.0], DT_LEFT);
                     for (i, (label, on)) in toggles.iter().enumerate() {
-                        let (x, y) = (14.0 + (i % 2) as f32 * 262.0, 158.0 + (i / 2) as f32 * 38.0);
+                        let (x, y) = (14.0 + (i % 2) as f32 * 300.0, 158.0 + (i / 2) as f32 * 38.0);
                         if *on {
                             text("\u{E73E}", icons, 13.0, 255, [x + 8.0, y, 24.0, 34.0], DT_CENTER);
                         }
-                        text(label, font, 14.0, 255, [x + 38.0, y, 206.0, 34.0], DT_LEFT);
+                        text(label, font, 14.0, 255, [x + 38.0, y, 246.0, 34.0], DT_LEFT);
                     }
                 }
             }
@@ -4682,6 +4967,7 @@ impl App {
                     }
                     IAct::Glass(l) => (if *l == self.light { 0.24 } else if hov { 0.16 } else { 0.08 }, 12.0),
                     IAct::Mute => (if hov { 0.16 } else { 0.08 }, 12.0),
+                    IAct::Card => (0.08, 16.0),
                     _ => (if hov { 0.2 } else { 0.1 }, 12.0),
                 };
                 pill(&mut cb, rect, radius * u, fill, 0.18);
@@ -4697,7 +4983,7 @@ impl App {
             if let Some(t) = &isl.tex_body {
                 quad(&mut cb, t, [0.0, 0.0, pw, ph]);
             }
-            if isl.tab == 3 {
+            if isl.tab == 4 {
                 for (act, r) in hits.iter() {
                     if let IAct::Tint(k) = act {
                         if let Some(Some(t)) = isl.swatches.get(*k) {
