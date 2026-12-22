@@ -4733,19 +4733,11 @@ impl App {
             ("Check for updates", false),
         ];
 
-        // the small pill: wifi, sound, battery
-        let pg = [
-            "\u{E701}".to_string(),
-            if vol.1 { "\u{E74F}".to_string() } else { "\u{E767}".to_string() },
-            battery_glyph().unwrap_or_else(|| "\u{E702}".to_string()),
-        ];
+        // the small pill: just the name
         let fp = |hdc: HDC| {
-            for (i, g) in pg.iter().enumerate() {
-                let i = i as f32;
-                dt(hdc, g, w!("Segoe Fluent Icons"), s(14.0), 400, 235,
-                   RECT { left: s(PILL_W / 3.0 * i), top: 0, right: s(PILL_W / 3.0 * (i + 1.0)), bottom: s(PILL_H) },
-                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
+            dt(hdc, "Marshall", w!("Segoe UI"), s(15.0), 700, 245,
+               RECT { left: 0, top: 0, right: s(PILL_W), bottom: s(PILL_H) },
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         };
         let tex_pill = text_tex(&dev, s(PILL_W), s(PILL_H), &fp);
 
