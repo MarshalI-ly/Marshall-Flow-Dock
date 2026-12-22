@@ -1651,6 +1651,7 @@ enum Popup {
     Optimize(String),
     OptList(String),
     Busy,
+    Power,
     Apps,
     Wifi,
     Sound,
@@ -1671,6 +1672,7 @@ fn popup_labels(p: &Popup) -> Vec<&'static str> {
     match p {
         Popup::None | Popup::Busy | Popup::Downloading | Popup::Apps | Popup::Wifi | Popup::Sound | Popup::Menu | Popup::Launcher | Popup::Tray => vec![],
         Popup::Checking => vec!["Cancel"],
+        Popup::Power => vec!["Restart", "Shut down", "Cancel"],
         Popup::Optimize(_) => vec!["Turn off", "Cancel"],
         Popup::OptList(_) => vec!["Undo all", "OK"],
         Popup::UpToDate(_) | Popup::Message(..) => vec!["OK"],
@@ -1689,6 +1691,7 @@ fn popup_text(p: &Popup) -> (String, String) {
         Popup::Message(t, m) => (t.clone(), m.clone()),
         Popup::Optimize(m) => ("Turn off extras?".into(), m.clone()),
         Popup::OptList(m) => ("Turned off".into(), m.clone()),
+        Popup::Power => ("Power".into(), "Save your work first.".into()),
         Popup::Busy => ("Working\u{2026}".into(), "This takes a few seconds.".into()),
     }
 }
@@ -1706,7 +1709,7 @@ fn popup_btn_design(labels: &[&str], h: f32) -> Vec<[f32; 4]> {
     let mut v = vec![[0.0f32; 4]; labels.len()];
     let mut right = POPUP_W - 18.0;
     for i in (0..labels.len()).rev() {
-        let w = if labels[i].len() > 8 { 168.0 } else { 100.0 };
+        let w = if labels.len() > 2 { 92.0 } else if labels[i].len() > 8 { 168.0 } else { 100.0 }; // three must fit
         v[i] = [right - w, h - 18.0 - 34.0, w, 34.0];
         right -= w + 10.0;
     }
@@ -3261,6 +3264,12 @@ impl App {
                 }
             }
             Popup::Available { url, .. } if i == 0 => self.start_download(url),
+            Popup::Power => {
+                if i < 2 {
+                    let _ = hidden_cmd("shutdown.exe", &[if i == 0 { "/r" } else { "/s" }, "/t", "0"]).spawn();
+                }
+                self.set_popup(Popup::None);
+            }
             Popup::Optimize(_) if i == 0 => self.start_optimize(true),
             Popup::OptList(_) if i == 0 => self.start_optimize(false),
             Popup::Optimize(_) | Popup::OptList(_) | Popup::Available { .. } | Popup::Checking | Popup::UpToDate(_) | Popup::Message(..) => {
@@ -3575,9 +3584,6 @@ impl App {
             ("Show in screenshots/recording", 9, self.shot),
             ("Check for updates", 8, false),
             ("Optimize PC (free RAM)", 12, optimizer_on()),
-            ("Date widget", 30, widgets::is_on(0)),
-            ("Music widget", 31, widgets::is_on(1)),
-            ("Weather widget", 32, widgets::is_on(2)),
             (if self.light { "Dark glass" } else { "Light glass" }, 3, false),
             ("Quit Marshall Flow", 4, false),
         ]);
@@ -3904,7 +3910,6 @@ impl App {
                     let _ = std::fs::write(&off, "");
                 }
             }
-            30..=32 => widgets::toggle((cmd - 30) as usize),
             9 => {
                 self.shot = !self.shot;
                 let flag = data_dir().join("liveglass.txt");
@@ -4515,6 +4520,7 @@ enum IAct {
     ClipClear,
     Widget(usize),
     AddWidget,
+    Power,
     QTile(usize),
     TextCol(bool),
     OutlineOn(bool),
@@ -4546,10 +4552,10 @@ const ISL_TOOLS: [(&str, &str, IAct); 8] = [
     ("\u{E740}", "Full screen", IAct::Keys(&[0x5B, 0x2C])),
     ("\u{E714}", "Record", IAct::Keys(&[0x5B, 0x12, 0x52])),
     ("\u{E76E}", "Emoji", IAct::Keys(&[0x5B, 0xBE])),
-    ("\u{E8EF}", "Calculator", IAct::Open("calc.exe")),
     ("\u{E9D9}", "Task Manager", IAct::Open("taskmgr.exe")),
     ("\u{E70F}", "Notepad", IAct::Open("notepad.exe")),
     ("\u{E713}", "Settings", IAct::Open("ms-settings:")),
+    ("\u{E7E8}", "Power", IAct::Power),
 ];
 
 /// widgets you can put on the Home strip. To add your own: add a name here, then draw it in island_build (search "WIDGET DRAWING")
@@ -5151,6 +5157,8 @@ impl App {
                         }
                         SetCapture(hwnd);
                         self.island_slide(x, &hits, u);
+                    } else if let IAct::Widget(n) = hits[k].0 {
+                        widgets::pick_up(n);
                     } else if let Some(i) = self.isl.as_mut() {
                         i.press = Some(k);
                     }
@@ -5252,8 +5260,9 @@ impl App {
                     i.clips.clear();
                 }
             }
-            IAct::Widget(k) => widgets::toggle(k),
+            IAct::Widget(_) => {} // dragged, not clicked
             IAct::AddWidget => {}
+            IAct::Power => self.set_popup(Popup::Power),
         }
         if let Some(i) = self.isl.as_mut() {
             i.rebuild = true;
@@ -5333,7 +5342,7 @@ impl App {
                     for (k, name) in ["Date", "Music", "Weather"].iter().enumerate() {
                         let x = 14.0 + k as f32 * 128.0;
                         text(name, font, 17.0, 255, [x, 252.0 + 14.0, 120.0, 28.0], DT_CENTER);
-                        let state = if widgets::is_on(k) { "On desktop \u{2713}" } else { "+ Add to desktop" };
+                        let state = if widgets::is_on(k) { "On desktop \u{2713}" } else { "Drag to desktop" };
                         text(state, font, 11.0, 170, [x, 252.0 + 46.0, 120.0, 20.0], DT_CENTER);
                     }
                 }

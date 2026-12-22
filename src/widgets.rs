@@ -5,22 +5,21 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const NAMES: [&str; 3] = ["Date widget", "Music widget", "Weather widget"];
 const SIZE: [(i32, i32); 3] = [(420, 130), (320, 130), (240, 130)];
 const FONTS: [(&str, PCWSTR); 6] = [("Light", w!("Segoe UI Light")), ("Classic", w!("Georgia")), ("Mono", w!("Consolas")), ("Handwritten", w!("Segoe Script")), ("Bold", w!("Impact")), ("Modern", w!("Bahnschrift"))];
 
 #[derive(Clone, Copy)]
 struct W { on: bool, x: i32, y: i32, font: usize, hwnd: isize }
-struct State { w: [W; 3], light: bool, title: String, artist: String, playing: bool, weather: String }
+struct State { w: [W; 3], light: bool, title: String, artist: String, playing: bool, weather: String, carry: Option<(usize, POINT)> }
 static S: Mutex<State> = Mutex::new(State {
-    w: [W { on: true, x: 80, y: 80, font: 0, hwnd: 0 }, W { on: true, x: 80, y: 230, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 380, font: 0, hwnd: 0 }],
-    light: false, title: String::new(), artist: String::new(), playing: false, weather: String::new(),
+    w: [W { on: false, x: 80, y: 80, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 230, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 380, font: 0, hwnd: 0 }],
+    light: false, title: String::new(), artist: String::new(), playing: false, weather: String::new(), carry: None,
 });
 
-fn file() -> std::path::PathBuf { crate::data_dir().join("desktop-widgets.txt") }
+fn file() -> std::path::PathBuf { crate::data_dir().join("placed-widgets.txt") }
 
 fn save() {
     let text: String = S.lock().unwrap().w.iter().map(|w| format!("{} {} {} {}\n", w.on as u8, w.x, w.y, w.font)).collect();
@@ -29,9 +28,51 @@ fn save() {
 
 pub fn is_on(i: usize) -> bool { S.lock().unwrap().w[i].on }
 
-pub fn toggle(i: usize) {
-    { let mut s = S.lock().unwrap(); s.w[i].on = !s.w[i].on; }
+fn remove(i: usize) {
+    S.lock().unwrap().w[i].on = false;
     save();
+}
+
+/// the mouse went down on this widget's tile in the top panel
+pub fn pick_up(i: usize) {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    S.lock().unwrap().carry = Some((i, p));
+}
+
+/// while the button is held the widget follows the mouse; letting go drops it on the desktop
+unsafe fn carry() {
+    let Some((i, from)) = S.lock().unwrap().carry else { return };
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    let held = GetAsyncKeyState(button.0 as i32) < 0;
+    // a plain click places nothing
+    let dragged = (p.x - from.x).abs() + (p.y - from.y).abs() > 40;
+    let (wd, ht) = ((SIZE[i].0 as f32 * scale()) as i32, (SIZE[i].1 as f32 * scale()) as i32);
+    let x = (p.x - wd / 2).clamp(0, (GetSystemMetrics(SM_CXSCREEN) - wd).max(0));
+    let y = (p.y - ht / 2).clamp(0, (GetSystemMetrics(SM_CYSCREEN) - ht).max(0));
+    let hwnd = {
+        let mut s = S.lock().unwrap();
+        if dragged {
+            (s.w[i].on, s.w[i].x, s.w[i].y) = (true, x, y);
+        }
+        if !held {
+            s.carry = None;
+        }
+        s.w[i].hwnd
+    };
+    if dragged && hwnd != 0 {
+        let h = HWND(hwnd as *mut c_void);
+        let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let _ = SetWindowPos(h, if held { HWND_TOPMOST } else { HWND_NOTOPMOST }, x, y, 0, 0, flags);
+        if !held {
+            let _ = SetWindowPos(h, HWND_BOTTOM, x, y, 0, 0, flags);
+        }
+    }
+    if dragged && !held {
+        save();
+    }
 }
 
 /// called by the dock: theme colour and what's playing
@@ -85,6 +126,7 @@ unsafe fn run() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        carry();
         for i in 0..3 {
             let (mut w, key, lines) = {
                 let s = S.lock().unwrap();
@@ -98,7 +140,7 @@ unsafe fn run() {
                 w.hwnd = h.0 as isize;
                 S.lock().unwrap().w[i].hwnd = w.hwnd;
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                 last[i].clear();
             } else if !w.on && w.hwnd != 0 {
                 let _ = DestroyWindow(HWND(w.hwnd as *mut c_void));
@@ -110,7 +152,8 @@ unsafe fn run() {
                 last[i] = key;
             }
         }
-        MsgWaitForMultipleObjects(None, false, 500, QS_ALLINPUT);
+        let busy = S.lock().unwrap().carry.is_some();
+        MsgWaitForMultipleObjects(None, false, if busy { 10 } else { 100 }, QS_ALLINPUT);
     }
 }
 
@@ -203,10 +246,7 @@ unsafe fn menu(hwnd: HWND, i: usize) {
         let _ = AppendMenuW(m, if n == font { MF_CHECKED } else { MF_STRING }, 100 + n, PCWSTR(t.as_ptr()));
     }
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-    for (n, name) in NAMES.iter().enumerate() {
-        let t: Vec<u16> = format!("{name}\0").encode_utf16().collect();
-        let _ = AppendMenuW(m, if is_on(n) { MF_CHECKED } else { MF_STRING }, 200 + n, PCWSTR(t.as_ptr()));
-    }
+    let _ = AppendMenuW(m, MF_STRING, 200, w!("Remove widget"));
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
     let _ = SetForegroundWindow(hwnd);
@@ -215,8 +255,8 @@ unsafe fn menu(hwnd: HWND, i: usize) {
     if (100..100 + FONTS.len()).contains(&c) {
         S.lock().unwrap().w[i].font = c - 100;
         save();
-    } else if (200..203).contains(&c) {
-        toggle(c - 200);
+    } else if c == 200 {
+        remove(i);
     }
 }
 
@@ -250,7 +290,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // main display only
                 let x = r.left.clamp(0, (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)).max(0));
                 let y = r.top.clamp(0, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)).max(0));
-                let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                 { let mut s = S.lock().unwrap(); s.w[i].x = x; s.w[i].y = y; }
                 save();
             }
