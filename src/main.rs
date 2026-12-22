@@ -669,15 +669,19 @@ unsafe fn icon_pixels(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     result
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn SHParseDisplayName(name: PCWSTR, bc: *mut c_void, pidl: *mut *mut c_void, attrs: u32, out: *mut u32) -> i32;
+}
+
 unsafe fn load_icon_pixels(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     let wp = wide(path);
     let mut sfi = SHFILEINFOW::default();
     let r = if path.starts_with("shell:") {
         // Store apps: no file on disk, so go through a shell item id
-        let mut pidl: *mut windows::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
-        if SHParseDisplayName(PCWSTR(wp.as_ptr()), None::<&windows::Win32::System::Com::IBindCtx>, &mut pidl, 0, None).is_err()
-            || pidl.is_null()
-        {
+        let mut pidl: *mut c_void = std::ptr::null_mut();
+        let hr = SHParseDisplayName(PCWSTR(wp.as_ptr()), std::ptr::null_mut(), &mut pidl, 0, std::ptr::null_mut());
+        if hr < 0 || pidl.is_null() {
             return None;
         }
         let r = SHGetFileInfoW(
