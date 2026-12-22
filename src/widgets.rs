@@ -150,6 +150,9 @@ unsafe fn draw(i: usize, hwnd: HWND, lines: &[(String, f32, f32)], font: usize) 
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, COLORREF(0x00FF_FFFF));
     for (text, size, top) in lines {
+        if text.is_empty() {
+            continue;
+        }
         let f = CreateFontW(-((size * k) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, FONTS[font].1);
         let of = SelectObject(dc, f);
         let mut r = RECT { left: (14.0 * k) as i32, top: (top * k) as i32, right: wd - (14.0 * k) as i32, bottom: ht };
