@@ -753,7 +753,23 @@ extern "system" {
     fn SHParseDisplayName(name: PCWSTR, bc: *mut c_void, pidl: *mut *mut c_void, attrs: u32, out: *mut u32) -> i32;
 }
 
+/// Store apps (WhatsApp) run from a WindowsApps folder whose exe has no icon; their icon lives under an app id.
+fn store_id(path: &str) -> Option<String> {
+    let rest = &path[path.to_lowercase().find("\\windowsapps\\")? + "\\windowsapps\\".len()..];
+    // folder name: Name_Version_Arch__Publisher
+    let parts: Vec<&str> = rest.split('\\').next()?.split('_').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let family = format!("shell:AppsFolder\\{}_{}!", parts[0], parts[parts.len() - 1]);
+    let listed = uwp_apps().into_iter().map(|a| a.1).find(|id| id.starts_with(&family));
+    Some(listed.unwrap_or(family + "App"))
+}
+
 unsafe fn load_icon_pixels(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(px) = store_id(path).and_then(|id| load_icon_pixels(&id)) {
+        return Some(px);
+    }
     let wp = wide(path);
     let mut sfi = SHFILEINFOW::default();
     let r = if path.starts_with("shell:") {
@@ -2094,6 +2110,10 @@ unsafe fn zoom_restore(target: HWND) {
         let on = BOOL(1);
         let _ = DwmSetWindowAttribute(target, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const BOOL as *const c_void, 4);
         let _ = ShowWindow(target, SW_RESTORE);
+        // keep the picture up until the real window has painted, or the app blinks out for a frame
+        for _ in 0..12 {
+            let _ = DwmFlush();
+        }
         let off = BOOL(0);
         let _ = DwmSetWindowAttribute(target, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const BOOL as *const c_void, 4);
         let _ = DestroyWindow(g);
