@@ -2074,52 +2074,77 @@ struct App {
     isl: Option<Island>, // the notch at the top of the screen
 }
 
-/// grow a live thumbnail from the mouse (the dock icon) to where the window will be, then restore it
-unsafe fn zoom_restore(target: HWND) {
-    let mut from = POINT::default();
-    let _ = GetCursorPos(&mut from);
-    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-    let _ = GetWindowPlacement(target, &mut wp);
-    let mut to = wp.rcNormalPosition;
-    if wp.flags.0 & 2 != 0 {
-        // it was maximized
-        to = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
-    }
-    let ghost = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP, from.x, from.y, 1, 1, None, None, None, None);
-    if let Ok(g) = ghost {
-        if let Ok(thumb) = DwmRegisterThumbnail(g, target) {
-            let _ = ShowWindow(g, SW_SHOWNOACTIVATE);
-            let start = Instant::now();
-            loop {
-                let t = (start.elapsed().as_secs_f32() / 0.22).min(1.0);
-                let e = 1.0 - (1.0 - t).powi(3);
-                let mix = |a: i32, b: i32| a + ((b - a) as f32 * e) as i32;
-                let (l, tp) = (mix(from.x, to.left), mix(from.y, to.top));
-                let (wd, ht) = (mix(from.x, to.right) - l, mix(from.y, to.bottom) - tp);
-                let _ = SetWindowPos(g, HWND_TOPMOST, l, tp, wd.max(1), ht.max(1), SWP_NOACTIVATE);
-                let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: 0x0000_000D, rcDestination: RECT { left: 0, top: 0, right: wd, bottom: ht }, opacity: (90.0 + 165.0 * e) as u8, fVisible: BOOL(1), ..Default::default() };
-                let _ = DwmUpdateThumbnailProperties(thumb, &props);
-                let _ = DwmFlush();
-                if t >= 1.0 {
-                    break;
-                }
-            }
-            let _ = DwmUnregisterThumbnail(thumb);
+/// Minimize or restore with Windows' own animation switched off; asking per window is ignored for other apps.
+unsafe fn show_instantly(h: HWND, cmd: SHOW_WINDOW_CMD) {
+    let size = size_of::<ANIMATIONINFO>() as u32;
+    let mut old = ANIMATIONINFO { cbSize: size, iMinAnimate: 0 };
+    let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let _ = SystemParametersInfoW(SPI_GETANIMATION, size, Some(&mut old as *mut _ as *mut c_void), none);
+    let mut off = ANIMATIONINFO { cbSize: size, iMinAnimate: 0 };
+    let _ = SystemParametersInfoW(SPI_SETANIMATION, size, Some(&mut off as *mut _ as *mut c_void), none);
+    let _ = ShowWindow(h, cmd);
+    let _ = DwmFlush();
+    let _ = SystemParametersInfoW(SPI_SETANIMATION, size, Some(&mut old as *mut _ as *mut c_void), none);
+}
+
+/// a live picture of the window shrinks to the mouse (the dock icon) when putting it away, and grows back from it
+unsafe fn zoom(target: HWND, away: bool) {
+    let cmd = if away { SW_MINIMIZE } else { SW_RESTORE };
+    let mut icon = POINT::default();
+    let _ = GetCursorPos(&mut icon);
+    let mut full = RECT::default();
+    if away {
+        let _ = GetWindowRect(target, &mut full);
+    } else {
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let _ = GetWindowPlacement(target, &mut wp);
+        full = wp.rcNormalPosition;
+        if wp.flags.0 & 2 != 0 {
+            // it was maximized
+            full = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
         }
-        // skip Windows' own restore animation so it doesn't play twice
-        let on = BOOL(1);
-        let _ = DwmSetWindowAttribute(target, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const BOOL as *const c_void, 4);
-        let _ = ShowWindow(target, SW_RESTORE);
-        // keep the picture up until the real window has painted, or the app blinks out for a frame
+    }
+    let ghost = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP, icon.x, icon.y, 1, 1, None, None, None, None);
+    let Ok(g) = ghost else { return show_instantly(target, cmd) };
+    let Ok(thumb) = DwmRegisterThumbnail(g, target) else {
+        let _ = DestroyWindow(g);
+        let _ = ShowWindow(target, cmd);
+        return;
+    };
+    // e: 0 = at the icon, 1 = full size
+    let draw = |e: f32| {
+        let mix = |a: i32, b: i32| a + ((b - a) as f32 * e) as i32;
+        let (l, t) = (mix(icon.x, full.left), mix(icon.y, full.top));
+        let (wd, ht) = ((mix(icon.x, full.right) - l).max(1), (mix(icon.y, full.bottom) - t).max(1));
+        let _ = SetWindowPos(g, HWND_TOPMOST, l, t, wd, ht, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: 0x0000_000D, rcDestination: RECT { left: 0, top: 0, right: wd, bottom: ht }, opacity: (90.0 + 165.0 * e) as u8, fVisible: BOOL(1), ..Default::default() };
+        let _ = DwmUpdateThumbnailProperties(thumb, &props);
+        let _ = DwmFlush();
+    };
+    if away {
+        // cover the window first, then take it away underneath
+        draw(1.0);
+        let _ = DwmFlush();
+        show_instantly(target, cmd);
+    }
+    let start = Instant::now();
+    loop {
+        let t = (start.elapsed().as_secs_f32() / 0.2).min(1.0);
+        let e = 1.0 - (1.0 - t).powi(3);
+        draw(if away { 1.0 - e } else { e });
+        if t >= 1.0 {
+            break;
+        }
+    }
+    if !away {
+        show_instantly(target, cmd);
+        // keep the picture up until the real window has painted
         for _ in 0..12 {
             let _ = DwmFlush();
         }
-        let off = BOOL(0);
-        let _ = DwmSetWindowAttribute(target, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const BOOL as *const c_void, 4);
-        let _ = DestroyWindow(g);
-    } else {
-        let _ = ShowWindow(target, SW_RESTORE);
     }
+    let _ = DwmUnregisterThumbnail(thumb);
+    let _ = DestroyWindow(g);
 }
 
 unsafe fn bring(h: HWND) {
@@ -2146,7 +2171,7 @@ unsafe fn launch_or_focus(it: &Item) {
     if it.hwnd.is_some() && !fg.0.is_null() && !IsIconic(fg).as_bool() {
         if let Some((p, _)) = exe_of(fg) {
             if p.eq_ignore_ascii_case(&it.path) {
-                let _ = ShowWindow(fg, SW_MINIMIZE);
+                zoom(fg, true);
                 return;
             }
         }
@@ -2154,7 +2179,7 @@ unsafe fn launch_or_focus(it: &Item) {
     if let Some(h) = it.hwnd {
         if IsWindow(h).as_bool() {
             if IsIconic(h).as_bool() {
-                zoom_restore(h);
+                zoom(h, false);
             }
             bring(h);
             return;
