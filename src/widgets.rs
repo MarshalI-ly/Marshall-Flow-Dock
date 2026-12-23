@@ -53,8 +53,8 @@ unsafe fn carry() {
     // a plain click places nothing
     let dragged = (p.x - from.x).abs() + (p.y - from.y).abs() > 40;
     let (wd, ht) = ((SIZE[i].0 as f32 * scale()) as i32, (SIZE[i].1 as f32 * scale()) as i32);
-    let x = (p.x - wd / 2).clamp(0, (GetSystemMetrics(SM_CXSCREEN) - wd).max(0));
-    let y = (p.y - ht / 2).clamp(0, (GetSystemMetrics(SM_CYSCREEN) - ht).max(0));
+    let x = snap(p.x - wd / 2, wd, GetSystemMetrics(SM_CXSCREEN));
+    let y = snap(p.y - ht / 2, ht, GetSystemMetrics(SM_CYSCREEN));
     let hwnd = {
         let mut s = S.lock().unwrap();
         if dragged {
@@ -69,12 +69,17 @@ unsafe fn carry() {
         let h = HWND(hwnd as *mut c_void);
         let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let _ = SetWindowPos(h, if held { HWND_TOPMOST } else { HWND_NOTOPMOST }, x, y, 0, 0, flags);
-        if !held {
+        if held {
+            show_grid(h);
+        } else {
             settle(h);
         }
     }
-    if dragged && !held {
-        save();
+    if !held {
+        hide_grid();
+        if dragged {
+            save();
+        }
     }
 }
 
@@ -195,6 +200,58 @@ unsafe fn settle(h: HWND) {
         let _ = SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     let _ = SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+static GRID: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// snap to the grid, or to the middle of the screen when close to it
+fn snap(pos: i32, len: i32, screen: i32) -> i32 {
+    let step = (20.0 * scale()) as i32;
+    let mid = (screen - len) / 2;
+    let v = if (pos - mid).abs() < step { mid } else { (pos + step / 2).div_euclid(step) * step };
+    v.clamp(0, (screen - len).max(0))
+}
+
+/// dots and centre lines over the main display, just under the widget being dragged
+unsafe fn show_grid(under: HWND) {
+    let mut h = HWND(GRID.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void);
+    let (wd, ht) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    if h.is_invalid() {
+        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let Ok(n) = CreateWindowExW(style, w!("STATIC"), w!(""), WS_POPUP, 0, 0, wd, ht, None, None, None, None) else { return };
+        h = n;
+        let dc = CreateCompatibleDC(None);
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: wd, biHeight: -ht, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        if let Ok(bmp) = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(dc, bmp);
+            let px = std::slice::from_raw_parts_mut(bits as *mut u32, (wd * ht) as usize);
+            let step = (20.0 * scale()) as i32;
+            for y in 0..ht {
+                for x in 0..wd {
+                    let (dx, dy) = (x % step, y % step);
+                    // premultiplied ARGB: centre lines, dots, then a faint shade
+                    px[(y * wd + x) as usize] = if (x - wd / 2).abs() < 1 || (y - ht / 2).abs() < 1 { 0x9060_6090 } else if dx < 2 && dy < 2 { 0x80_808080 } else { 0x2800_0000 };
+                }
+            }
+            let size = SIZE { cx: wd, cy: ht };
+            let zero = POINT::default();
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+            let _ = UpdateLayeredWindow(h, None, Some(&zero), Some(&size), dc, Some(&zero), COLORREF(0), Some(&blend), ULW_ALPHA);
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp);
+        }
+        let _ = DeleteDC(dc);
+        GRID.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _ = SetWindowPos(h, under, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+unsafe fn hide_grid() {
+    let h = GRID.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if h != 0 {
+        let _ = DestroyWindow(HWND(h as *mut c_void));
+    }
 }
 
 /// (text, size, top)
@@ -328,7 +385,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
+        WM_ENTERSIZEMOVE => {
+            show_grid(hwnd);
+            LRESULT(0)
+        }
+        WM_MOVING => {
+            let r = &mut *(lp.0 as *mut RECT);
+            let (wd, ht) = (r.right - r.left, r.bottom - r.top);
+            r.left = snap(r.left, wd, GetSystemMetrics(SM_CXSCREEN));
+            r.top = snap(r.top, ht, GetSystemMetrics(SM_CYSCREEN));
+            (r.right, r.bottom) = (r.left + wd, r.top + ht);
+            LRESULT(1)
+        }
         WM_EXITSIZEMOVE => {
+            hide_grid();
             if let Some(i) = index(hwnd) {
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
