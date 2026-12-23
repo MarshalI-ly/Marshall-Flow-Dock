@@ -2014,6 +2014,50 @@ struct App {
     isl: Option<Island>, // the notch at the top of the screen
 }
 
+/// grow a live thumbnail from the mouse (the dock icon) to where the window will be, then restore it
+unsafe fn zoom_restore(target: HWND) {
+    let mut from = POINT::default();
+    let _ = GetCursorPos(&mut from);
+    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let _ = GetWindowPlacement(target, &mut wp);
+    let mut to = wp.rcNormalPosition;
+    if wp.flags.0 & 2 != 0 {
+        // it was maximized
+        to = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+    }
+    let ghost = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP, from.x, from.y, 1, 1, None, None, None, None);
+    if let Ok(g) = ghost {
+        if let Ok(thumb) = DwmRegisterThumbnail(g, target) {
+            let _ = ShowWindow(g, SW_SHOWNOACTIVATE);
+            let start = Instant::now();
+            loop {
+                let t = (start.elapsed().as_secs_f32() / 0.22).min(1.0);
+                let e = 1.0 - (1.0 - t).powi(3);
+                let mix = |a: i32, b: i32| a + ((b - a) as f32 * e) as i32;
+                let (l, tp) = (mix(from.x, to.left), mix(from.y, to.top));
+                let (wd, ht) = (mix(from.x, to.right) - l, mix(from.y, to.bottom) - tp);
+                let _ = SetWindowPos(g, HWND_TOPMOST, l, tp, wd.max(1), ht.max(1), SWP_NOACTIVATE);
+                let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: 0x0000_000D, rcDestination: RECT { left: 0, top: 0, right: wd, bottom: ht }, opacity: (90.0 + 165.0 * e) as u8, fVisible: BOOL(1), ..Default::default() };
+                let _ = DwmUpdateThumbnailProperties(thumb, &props);
+                let _ = DwmFlush();
+                if t >= 1.0 {
+                    break;
+                }
+            }
+            let _ = DwmUnregisterThumbnail(thumb);
+        }
+        // skip Windows' own restore animation so it doesn't play twice
+        let on = BOOL(1);
+        let _ = DwmSetWindowAttribute(target, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const BOOL as *const c_void, 4);
+        let _ = ShowWindow(target, SW_RESTORE);
+        let off = BOOL(0);
+        let _ = DwmSetWindowAttribute(target, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const BOOL as *const c_void, 4);
+        let _ = DestroyWindow(g);
+    } else {
+        let _ = ShowWindow(target, SW_RESTORE);
+    }
+}
+
 unsafe fn launch_or_focus(it: &Item) {
     if it.hwnd.is_some() {
         let wins = picker::windows_of(&it.path);
@@ -2034,7 +2078,7 @@ unsafe fn launch_or_focus(it: &Item) {
     if let Some(h) = it.hwnd {
         if IsWindow(h).as_bool() {
             if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
+                zoom_restore(h);
             }
             let _ = SetForegroundWindow(h);
             return;
@@ -3591,7 +3635,7 @@ impl App {
         }
         v.extend([
             ("Lock dock", 11, self.locked),
-            ("Auto-hide", 5, self.autohide),
+            ("Stay (dock never hides)", 5, !self.autohide),
             ("Hide Windows taskbar", 6, self.hide_taskbar),
             ("Start with Windows", 7, self.autostart),
             ("Open apps maximized", 10, data_dir().join("maximize.txt").exists()),
@@ -4887,7 +4931,7 @@ impl App {
                 for (i, t) in ISL_TOOLS.iter().enumerate() {
                     v.push((t.2, [358.0 + (i % 2) as f32 * 128.0, 56.0 + (i / 2) as f32 * 46.0, 120.0, 38.0]));
                 }
-                for k in 0..3 {
+                for k in 0..=widgets::tiles().len() {
                     v.push((IAct::Widget(k), [14.0 + k as f32 * 128.0, 252.0, 120.0, 74.0]));
                 }
             }
@@ -4978,9 +5022,9 @@ impl App {
         }
         let m = self.media.lock().map(|g| g.clone()).unwrap_or_default();
         let key = format!(
-            "{}|{:?}|{}|{}|{}|{}|{:?}|{}{}{}{}{}",
+            "{}|{:?}|{}|{}|{}|{}|{:?}|{}{}{}{}{}|{}",
             clock_strings().0, battery(), m.title, m.artist, m.playing, self.nets.len(), self.vol,
-            self.light, self.autohide, self.hide_taskbar, self.autostart, self.locked as u8 + 2 * optimizer_on() as u8 + 4 * widgets::is_on(0) as u8 + 8 * widgets::is_on(1) as u8 + 16 * widgets::is_on(2) as u8 + 32 * winblur::on() as u8
+            self.light, self.autohide, self.hide_taskbar, self.autostart, self.locked as u8 + 2 * optimizer_on() as u8 + 4 * winblur::on() as u8, widgets::sig()
         );
         if let Some(i) = self.isl.as_mut() {
             if i.key != key {
@@ -5182,7 +5226,7 @@ impl App {
                         SetCapture(hwnd);
                         self.island_slide(x, &hits, u);
                     } else if let IAct::Widget(n) = hits[k].0 {
-                        widgets::pick_up(n);
+                        widgets::tile(n);
                     } else if let Some(i) = self.isl.as_mut() {
                         i.press = Some(k);
                     }
@@ -5363,13 +5407,14 @@ impl App {
                         text(t.0, icons, 16.0, 255, [x + 8.0, y, 28.0, 38.0], DT_CENTER);
                         text(t.1, font, 13.0, 255, [x + 38.0, y, 80.0, 38.0], DT_LEFT);
                     }
-                    // desktop widgets: click to put one on the desktop or take it off
-                    for (k, name) in ["Date", "Music", "Weather"].iter().enumerate() {
+                    // desktop widgets: click a tile to remove it, + to add one
+                    let names = widgets::tiles();
+                    for (k, name) in names.iter().enumerate() {
                         let x = 14.0 + k as f32 * 128.0;
-                        text(name, font, 17.0, 255, [x, 252.0 + 14.0, 120.0, 28.0], DT_CENTER);
-                        let state = if widgets::is_on(k) { "\u{00D7}  Remove" } else { "Drag to desktop" };
-                        text(state, font, 11.0, 170, [x, 252.0 + 46.0, 120.0, 20.0], DT_CENTER);
+                        text(name, font, 17.0, 255, [x, 266.0, 120.0, 28.0], DT_CENTER);
+                        text("\u{00D7}  Remove", font, 11.0, 170, [x, 298.0, 120.0, 20.0], DT_CENTER);
                     }
+                    text("+", font, 34.0, 255, [14.0 + names.len() as f32 * 128.0, 262.0, 120.0, 46.0], DT_CENTER);
                 }
                 1 => {
                     if clips.is_empty() {

@@ -1,85 +1,51 @@
-// Desktop widgets (clock, music, weather): small layered windows on the main display, behind all apps.
+// Desktop widgets (date, music, weather, photo, GIF): layered windows on the main display, behind all apps.
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use windows::core::{w, PCWSTR};
+use std::result::Result::Ok; // GDI+ also exports an "Ok"
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::GdiPlus::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Controls::Dialogs::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, ReleaseCapture, SetCapture, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const SIZE: [(i32, i32); 3] = [(420, 130), (320, 130), (240, 130)];
+const NAMES: [&str; 5] = ["Date", "Music", "Weather", "Photo", "GIF"];
+const BASE: [(i32, i32); 5] = [(420, 130), (320, 130), (240, 130), (260, 200), (200, 200)];
 const FONTS: [(&str, PCWSTR); 8] = [("Light", w!("Segoe UI Light")), ("Classic", w!("Georgia")), ("Mono", w!("Consolas")), ("Handwritten", w!("Segoe Script")), ("Bold", w!("Impact")), ("Modern", w!("Bahnschrift")), ("Gothic", w!("Pirata One")), ("Fraktur", w!("UnifrakturMaguntia"))];
 
+#[derive(Clone, Default)]
+struct W { id: usize, kind: usize, x: i32, y: i32, w: i32, h: i32, font: usize, path: String, hwnd: isize }
+/// what the mouse is doing to a widget: corner is (right, bottom), None = moving
 #[derive(Clone, Copy)]
-struct W { on: bool, x: i32, y: i32, font: usize, hwnd: isize }
-struct State { w: [W; 3], light: bool, title: String, artist: String, playing: bool, weather: String, carry: Option<(usize, POINT)> }
-static S: Mutex<State> = Mutex::new(State {
-    w: [W { on: false, x: 80, y: 80, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 230, font: 0, hwnd: 0 }, W { on: false, x: 80, y: 380, font: 0, hwnd: 0 }],
-    light: false, title: String::new(), artist: String::new(), playing: false, weather: String::new(), carry: None,
-});
+struct Drag { id: usize, from: POINT, start: [i32; 4], corner: Option<(bool, bool)> }
+struct State { list: Vec<W>, next: usize, light: bool, title: String, artist: String, playing: bool, weather: String, drag: Option<Drag>, placing: Option<(usize, bool)>, add: bool }
+static S: Mutex<State> = Mutex::new(State { list: Vec::new(), next: 1, light: false, title: String::new(), artist: String::new(), playing: false, weather: String::new(), drag: None, placing: None, add: false });
 
-fn file() -> std::path::PathBuf { crate::data_dir().join("placed-widgets.txt") }
+fn file() -> std::path::PathBuf { crate::data_dir().join("widgets-v2.txt") }
 
 fn save() {
-    let text: String = S.lock().unwrap().w.iter().map(|w| format!("{} {} {} {}\n", w.on as u8, w.x, w.y, w.font)).collect();
+    let text: String = S.lock().unwrap().list.iter().map(|w| format!("{}|{}|{}|{}|{}|{}|{}\n", w.kind, w.x, w.y, w.w, w.h, w.font, w.path)).collect();
     let _ = std::fs::write(file(), text);
 }
 
-pub fn is_on(i: usize) -> bool { S.lock().unwrap().w[i].on }
+/// names of the widgets shown as tiles in the top panel (three fit, plus the + tile)
+pub fn tiles() -> Vec<&'static str> { S.lock().unwrap().list.iter().take(3).map(|w| NAMES[w.kind]).collect() }
 
-fn remove(i: usize) {
-    S.lock().unwrap().w[i].on = false;
-    save();
-}
+/// changes whenever the tiles need redrawing
+pub fn sig() -> usize { S.lock().unwrap().list.iter().take(3).fold(0, |a, w| a * 6 + w.kind + 1) }
 
-/// the mouse went down on this widget's tile in the top panel
-pub fn pick_up(i: usize) {
-    if is_on(i) {
-        return remove(i);
-    }
-    let mut p = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut p) };
-    S.lock().unwrap().carry = Some((i, p));
-}
-
-/// while the button is held the widget follows the mouse; letting go drops it on the desktop
-unsafe fn carry() {
-    let Some((i, from)) = S.lock().unwrap().carry else { return };
-    let mut p = POINT::default();
-    let _ = GetCursorPos(&mut p);
-    let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
-    let held = GetAsyncKeyState(button.0 as i32) < 0;
-    // a plain click places nothing
-    let dragged = (p.x - from.x).abs() + (p.y - from.y).abs() > 40;
-    let (wd, ht) = ((SIZE[i].0 as f32 * scale()) as i32, (SIZE[i].1 as f32 * scale()) as i32);
-    let x = snap(p.x - wd / 2, wd, GetSystemMetrics(SM_CXSCREEN));
-    let y = snap(p.y - ht / 2, ht, GetSystemMetrics(SM_CYSCREEN));
-    let hwnd = {
-        let mut s = S.lock().unwrap();
-        if dragged {
-            (s.w[i].on, s.w[i].x, s.w[i].y) = (true, x, y);
-        }
-        if !held {
-            s.carry = None;
-        }
-        s.w[i].hwnd
-    };
-    if dragged && hwnd != 0 {
-        let h = HWND(hwnd as *mut c_void);
-        let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        let _ = SetWindowPos(h, if held { HWND_TOPMOST } else { HWND_NOTOPMOST }, x, y, 0, 0, flags);
-        if held {
-            show_grid(h);
-        } else {
-            settle(h);
-        }
-    }
-    if !held {
-        hide_grid();
-        if dragged {
-            save();
-        }
+/// a tile in the top panel was pressed: remove that widget, or open the add menu for the + tile
+pub fn tile(k: usize) {
+    let mut s = S.lock().unwrap();
+    if k < s.list.len().min(3) {
+        s.list.remove(k);
+        drop(s);
+        save();
+    } else {
+        s.add = true;
     }
 }
 
@@ -97,15 +63,21 @@ pub fn sync(light: bool, title: &str, artist: &str, playing: bool) {
 pub fn start() {
     if let Ok(t) = std::fs::read_to_string(file()) {
         let mut s = S.lock().unwrap();
-        for (w, l) in s.w.iter_mut().zip(t.lines()) {
-            let v: Vec<i32> = l.split(' ').filter_map(|n| n.parse().ok()).collect();
-            if v.len() == 4 {
-                (w.on, w.x, w.y, w.font) = (v[0] == 1, v[1], v[2], v[3] as usize % FONTS.len());
+        for l in t.lines() {
+            let p: Vec<&str> = l.splitn(7, '|').collect();
+            if p.len() < 7 {
+                continue;
+            }
+            let v: Vec<i32> = p[..6].iter().filter_map(|n| n.parse().ok()).collect();
+            if v.len() == 6 && (v[0] as usize) < NAMES.len() {
+                let id = s.next;
+                s.next += 1;
+                s.list.push(W { id, kind: v[0] as usize, x: v[1], y: v[2], w: v[3], h: v[4], font: v[5] as usize % FONTS.len(), path: p[6].into(), hwnd: 0 });
             }
         }
     }
     std::thread::spawn(|| loop {
-        if !is_on(2) {
+        if !S.lock().unwrap().list.iter().any(|w| w.kind == 2) {
             std::thread::sleep(std::time::Duration::from_secs(5));
             continue;
         }
@@ -118,58 +90,6 @@ pub fn start() {
         std::thread::sleep(std::time::Duration::from_secs(if ok { 1800 } else { 60 }));
     });
     std::thread::spawn(|| unsafe { run() });
-}
-
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
-
-fn scale() -> f32 { unsafe { (GetSystemMetrics(SM_CYSCREEN) as f32 / 1080.0).max(1.0) } }
-
-unsafe fn run() {
-    // bundled blackletter fonts (SIL Open Font License, from Google Fonts)
-    for f in [&include_bytes!("gothic.ttf")[..], &include_bytes!("fraktur.ttf")[..]] {
-        let n = 0u32;
-        let _ = AddFontMemResourceEx(f.as_ptr() as *const c_void, f.len() as u32, None, &n);
-    }
-    let Ok(inst) = GetModuleHandleW(None) else { return };
-    let class = w!("MarshallFlowWidget");
-    let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
-    RegisterClassW(&wc);
-    let mut last = [String::new(), String::new(), String::new()];
-    let mut msg = MSG::default();
-    loop {
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        carry();
-        for i in 0..3 {
-            let (mut w, key, lines) = {
-                let s = S.lock().unwrap();
-                let lines = content(i, &s);
-                (s.w[i], format!("{}{}{lines:?}", s.light, s.w[i].font), lines)
-            };
-            if w.on && w.hwnd == 0 {
-                let Ok(h) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, w.x, w.y, 1, 1, None, None, inst, None) else { continue };
-                w.hwnd = h.0 as isize;
-                S.lock().unwrap().w[i].hwnd = w.hwnd;
-                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                last[i].clear();
-            } else if !w.on && w.hwnd != 0 {
-                let _ = DestroyWindow(HWND(w.hwnd as *mut c_void));
-                S.lock().unwrap().w[i].hwnd = 0;
-                continue;
-            }
-            if w.on && last[i] != key {
-                draw(i, HWND(w.hwnd as *mut c_void), &lines, w.font);
-                last[i] = key;
-            }
-            if w.on && S.lock().unwrap().carry.is_none() {
-                settle(HWND(w.hwnd as *mut c_void));
-            }
-        }
-        let busy = S.lock().unwrap().carry.is_some();
-        MsgWaitForMultipleObjects(None, false, if busy { 10 } else { 100 }, QS_ALLINPUT);
-    }
 }
 
 /// the window that shows the desktop icons (Progman, or a WorkerW)
@@ -255,12 +175,12 @@ unsafe fn hide_grid() {
 }
 
 /// (text, size, top)
-fn content(i: usize, s: &State) -> Vec<(String, f32, f32)> {
+fn content(i: usize, font: usize, s: &State) -> Vec<(String, f32, f32)> {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     match i {
         0 => {
             let day = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"][t.wDayOfWeek as usize % 7];
-            let day = if s.w[0].font >= 6 { format!("{}{}", &day[..1], day[1..].to_lowercase()) } else { day.to_string() };
+            let day = if font >= 6 { format!("{}{}", &day[..1], day[1..].to_lowercase()) } else { day.to_string() };
             vec![(day, 58.0, 14.0), (format!("{:02}  |  {:02}  |  {}", t.wDay, t.wMonth, t.wYear), 22.0, 90.0)]
         }
         1 => {
@@ -279,10 +199,166 @@ fn content(i: usize, s: &State) -> Vec<(String, f32, f32)> {
     }
 }
 
-/// white text on black gives a coverage mask, which is then tinted over a rounded glass panel
-unsafe fn draw(i: usize, hwnd: HWND, lines: &[(String, f32, f32)], font: usize) {
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+
+fn scale() -> f32 { unsafe { (GetSystemMetrics(SM_CYSCREEN) as f32 / 1080.0).max(1.0) } }
+
+fn screen() -> (i32, i32) { unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) } }
+
+unsafe fn pick_file(gif: bool) -> Option<String> {
+    let filter: Vec<u16> = if gif { "GIF\0*.gif\0\0" } else { "Pictures\0*.jpg;*.jpeg;*.png;*.bmp\0\0" }.encode_utf16().collect();
+    let mut buf = [0u16; 520];
+    let mut o = OPENFILENAMEW { lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32, lpstrFilter: PCWSTR(filter.as_ptr()), lpstrFile: PWSTR(buf.as_mut_ptr()), nMaxFile: buf.len() as u32, Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR, ..Default::default() };
+    GetOpenFileNameW(&mut o).as_bool().then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]))
+}
+
+/// the + tile: choose a widget, it follows the mouse until you click the desktop spot
+unsafe fn add_menu(owner: HWND) {
+    let Ok(m) = CreatePopupMenu() else { return };
+    for (n, name) in NAMES.iter().enumerate() {
+        let t = wide(&format!("Add {name} widget"));
+        let _ = AppendMenuW(m, MF_STRING, n + 1, PCWSTR(t.as_ptr()));
+    }
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let _ = SetForegroundWindow(owner);
+    let c = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, owner, None).0 as usize;
+    let _ = DestroyMenu(m);
+    if c == 0 {
+        return;
+    }
+    let kind = c - 1;
+    let path = if kind >= 3 { let Some(f) = pick_file(kind == 4) else { return }; f } else { String::new() };
     let k = scale();
-    let (wd, ht) = ((SIZE[i].0 as f32 * k) as i32, (SIZE[i].1 as f32 * k) as i32);
+    let mut s = S.lock().unwrap();
+    let id = s.next;
+    s.next += 1;
+    let (wd, ht) = ((BASE[kind].0 as f32 * k) as i32, (BASE[kind].1 as f32 * k) as i32);
+    s.list.push(W { id, kind, x: p.x - wd / 2, y: p.y - ht / 2, w: wd, h: ht, font: 0, path, hwnd: 0 });
+    s.placing = Some((id, false));
+    drop(s);
+    save();
+}
+
+/// a newly added widget sticks to the mouse until the next click
+unsafe fn placing() {
+    let Some((id, armed)) = S.lock().unwrap().placing else { return };
+    let down = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0;
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let mut s = S.lock().unwrap();
+    let Some(w) = s.list.iter_mut().find(|w| w.id == id) else { s.placing = None; return };
+    w.x = snap(p.x - w.w / 2, w.w, screen().0);
+    w.y = snap(p.y - w.h / 2, w.h, screen().1);
+    let (x, y, hwnd) = (w.x, w.y, HWND(w.hwnd as *mut c_void));
+    let done = armed && down;
+    s.placing = if done { None } else { Some((id, armed || !down)) };
+    drop(s);
+    if !hwnd.is_invalid() {
+        let _ = SetWindowPos(hwnd, if done { HWND_NOTOPMOST } else { HWND_TOPMOST }, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        if done {
+            hide_grid();
+            settle(hwnd);
+            save();
+        } else {
+            show_grid(hwnd);
+        }
+    }
+}
+
+unsafe fn image(cache: &mut HashMap<String, (usize, u32)>, path: &str) -> (usize, u32) {
+    *cache.entry(path.to_string()).or_insert_with(|| {
+        let mut img: *mut GpImage = std::ptr::null_mut();
+        GdipLoadImageFromFile(PCWSTR(wide(path).as_ptr()), &mut img);
+        let mut n = 1u32;
+        if !img.is_null() && path.to_lowercase().ends_with(".gif") {
+            GdipImageGetFrameCount(img, &FrameDimensionTime, &mut n);
+        }
+        (img as usize, n.max(1))
+    })
+}
+
+unsafe fn run() {
+    // bundled blackletter fonts (SIL Open Font License, from Google Fonts)
+    for f in [&include_bytes!("gothic.ttf")[..], &include_bytes!("fraktur.ttf")[..]] {
+        let n = 0u32;
+        let _ = AddFontMemResourceEx(f.as_ptr() as *const c_void, f.len() as u32, None, &n);
+    }
+    let mut token = 0usize;
+    let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+    GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+    let Ok(inst) = GetModuleHandleW(None) else { return };
+    let class = w!("MarshallFlowWidget");
+    let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
+    RegisterClassW(&wc);
+    let owner = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, inst, None).unwrap_or_default();
+    let mut images: HashMap<String, (usize, u32)> = HashMap::new();
+    let mut shown: HashMap<usize, (isize, String)> = HashMap::new();
+    let start = std::time::Instant::now();
+    let mut msg = MSG::default();
+    loop {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if std::mem::take(&mut S.lock().unwrap().add) {
+            add_menu(owner);
+        }
+        // windows of removed widgets
+        let ids: Vec<usize> = S.lock().unwrap().list.iter().map(|w| w.id).collect();
+        shown.retain(|id, v| {
+            let keep = ids.contains(id);
+            if !keep {
+                let _ = DestroyWindow(HWND(v.0 as *mut c_void));
+            }
+            keep
+        });
+        let mut animated = false;
+        for id in ids {
+            let (mut w, light, lines) = {
+                let s = S.lock().unwrap();
+                let Some(w) = s.list.iter().find(|w| w.id == id).cloned() else { continue };
+                let lines = if w.kind < 3 { content(w.kind, w.font, &s) } else { Vec::new() };
+                (w, s.light, lines)
+            };
+            if w.hwnd == 0 {
+                let Ok(h) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, w.x, w.y, 1, 1, None, None, inst, None) else { continue };
+                w.hwnd = h.0 as isize;
+                if let Some(e) = S.lock().unwrap().list.iter_mut().find(|e| e.id == id) {
+                    e.hwnd = w.hwnd;
+                }
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                shown.insert(id, (w.hwnd, String::new()));
+            }
+            let mut img = (0usize, 1u32);
+            if w.kind >= 3 {
+                img = image(&mut images, &w.path);
+            }
+            let frame = (start.elapsed().as_millis() / 80) as u32 % img.1;
+            animated |= img.1 > 1;
+            let key = format!("{light}{}{}x{}{frame}{lines:?}", w.font, w.w, w.h);
+            let h = HWND(w.hwnd as *mut c_void);
+            if let Some(v) = shown.get_mut(&id) {
+                if v.1 != key {
+                    draw(&w, h, light, &lines, img.0 as *mut GpImage, frame);
+                    v.1 = key;
+                }
+            }
+            let busy = { let s = S.lock().unwrap(); s.drag.is_some() || s.placing.is_some() };
+            if !busy {
+                settle(h);
+            }
+        }
+        placing();
+        let busy = S.lock().unwrap().placing.is_some();
+        MsgWaitForMultipleObjects(None, false, if busy { 10 } else if animated { 40 } else { 100 }, QS_ALLINPUT);
+    }
+}
+
+/// GDI+ paints the picture, GDI paints a white-on-black text mask that is tinted over a rounded panel
+unsafe fn draw(it: &W, hwnd: HWND, light: bool, lines: &[(String, f32, f32)], img: *mut GpImage, frame: u32) {
+    let (wd, ht) = (it.w.max(1), it.h.max(1));
+    let k = (wd as f32 / BASE[it.kind].0 as f32).min(ht as f32 / BASE[it.kind].1 as f32);
     let dc = CreateCompatibleDC(None);
     let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: wd, biHeight: -ht, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
     let mut bits: *mut c_void = std::ptr::null_mut();
@@ -290,32 +366,54 @@ unsafe fn draw(i: usize, hwnd: HWND, lines: &[(String, f32, f32)], font: usize) 
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, COLORREF(0x00FF_FFFF));
+    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (wd * ht) as usize);
     for (text, size, top) in lines {
         if text.is_empty() {
             continue;
         }
-        let f = CreateFontW(-((size * k) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, FONTS[font].1);
+        let f = CreateFontW(-((size * k) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, FONTS[it.font].1);
         let of = SelectObject(dc, f);
-        let mut r = RECT { left: (14.0 * k) as i32, top: (top * k) as i32, right: wd - (14.0 * k) as i32, bottom: ht };
-        let mut t = wide(text);
+        let mid = (ht - (BASE[it.kind].1 as f32 * k) as i32) / 2;
+        let mut r = RECT { left: (14.0 * k) as i32, top: mid + (top * k) as i32, right: wd - (14.0 * k) as i32, bottom: ht };
+        let mut t: Vec<u16> = text.encode_utf16().collect();
         DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(dc, of);
         let _ = DeleteObject(f);
     }
     let _ = GdiFlush();
-    let light = S.lock().unwrap().light;
+    if it.kind >= 3 && !img.is_null() {
+        // fill the frame, cropping the overflow
+        let (mut iw, mut ih) = (0u32, 0u32);
+        GdipGetImageWidth(img, &mut iw);
+        GdipGetImageHeight(img, &mut ih);
+        GdipImageSelectActiveFrame(img, &FrameDimensionTime, frame);
+        let mut surface: *mut GpBitmap = std::ptr::null_mut();
+        // 0x000E200B = 32-bit premultiplied ARGB
+        GdipCreateBitmapFromScan0(wd, ht, wd * 4, 0x000E_200B, Some(bits as *const u8), &mut surface);
+        let mut g: *mut GpGraphics = std::ptr::null_mut();
+        GdipGetImageGraphicsContext(surface as *mut GpImage, &mut g);
+        let z = (wd as f32 / iw.max(1) as f32).max(ht as f32 / ih.max(1) as f32);
+        let (dw, dh) = ((iw as f32 * z) as i32, (ih as f32 * z) as i32);
+        GdipDrawImageRectI(g, img, (wd - dw) / 2, (ht - dh) / 2, dw, dh);
+        GdipDeleteGraphics(g);
+        GdipDisposeImage(surface as *mut GpImage);
+    }
     let (bg, fg, alpha) = if light { (235.0, 20.0, 205.0) } else { (22.0, 245.0, 195.0) };
-    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (wd * ht) as usize);
-    let rad = 26.0 * k;
+    let rad = (26.0 * k).min(ht as f32 / 3.0);
     for y in 0..ht {
         for x in 0..wd {
             let p = &mut px[(y * wd + x) as usize];
-            let c = ((*p >> 8) & 255) as f32 / 255.0;
             let dx = (rad - x as f32 - 0.5).max(x as f32 + 0.5 - (wd as f32 - rad)).max(0.0);
             let dy = (rad - y as f32 - 0.5).max(y as f32 + 0.5 - (ht as f32 - rad)).max(0.0);
             let inside = (rad - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            if it.kind >= 3 {
+                let cut = |s: u32| (((*p >> s) & 255) as f32 * inside) as u32;
+                *p = cut(24) << 24 | cut(16) << 16 | cut(8) << 8 | cut(0);
+                continue;
+            }
+            let c = ((*p >> 8) & 255) as f32 / 255.0;
             // the date floats with no panel (alpha 1 so it can still be grabbed anywhere)
-            let (a, v) = if i == 0 {
+            let (a, v) = if it.kind == 0 {
                 let a = (c * 255.0).max(1.0);
                 (a, (fg * a / 255.0) as u32)
             } else {
@@ -334,16 +432,24 @@ unsafe fn draw(i: usize, hwnd: HWND, lines: &[(String, f32, f32)], font: usize) 
     let _ = DeleteDC(dc);
 }
 
-fn index(hwnd: HWND) -> Option<usize> { S.lock().unwrap().w.iter().position(|w| w.hwnd == hwnd.0 as isize) }
+fn find(hwnd: HWND) -> Option<W> { S.lock().unwrap().list.iter().find(|w| w.hwnd == hwnd.0 as isize).cloned() }
 
-unsafe fn menu(hwnd: HWND, i: usize) {
-    let Ok(m) = CreatePopupMenu() else { return };
-    let font = S.lock().unwrap().w[i].font;
-    for (n, f) in FONTS.iter().enumerate() {
-        let t: Vec<u16> = format!("Font: {}\0", f.0).encode_utf16().collect();
-        let _ = AppendMenuW(m, if n == font { MF_CHECKED } else { MF_STRING }, 100 + n, PCWSTR(t.as_ptr()));
+fn edit(id: usize, f: impl FnOnce(&mut W)) {
+    if let Some(w) = S.lock().unwrap().list.iter_mut().find(|w| w.id == id) {
+        f(w);
     }
-    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+}
+
+unsafe fn menu(hwnd: HWND, it: &W) {
+    let Ok(m) = CreatePopupMenu() else { return };
+    if it.kind < 3 {
+        for (n, f) in FONTS.iter().enumerate() {
+            let t = wide(&format!("Font: {}", f.0));
+            let _ = AppendMenuW(m, if n == it.font { MF_CHECKED } else { MF_STRING }, 100 + n, PCWSTR(t.as_ptr()));
+        }
+    } else {
+        let _ = AppendMenuW(m, MF_STRING, 201, w!("Change picture\u{2026}"));
+    }
     let _ = AppendMenuW(m, MF_STRING, 200, w!("Remove widget"));
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
@@ -351,67 +457,77 @@ unsafe fn menu(hwnd: HWND, i: usize) {
     let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, None).0 as usize;
     let _ = DestroyMenu(m);
     if (100..100 + FONTS.len()).contains(&c) {
-        S.lock().unwrap().w[i].font = c - 100;
-        save();
+        edit(it.id, |w| w.font = c - 100);
     } else if c == 200 {
-        remove(i);
+        S.lock().unwrap().list.retain(|w| w.id != it.id);
+    } else if c == 201 {
+        if let Some(f) = pick_file(it.kind == 4) {
+            edit(it.id, |w| w.path = f);
+        }
     }
+    save();
 }
 
+/// drag the middle to move, drag a corner to resize
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let k = scale();
+    let x = (lp.0 & 0xFFFF) as i16 as i32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
     match msg {
-        // drag from anywhere except the music buttons
-        WM_NCHITTEST => {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut r);
-            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32 - r.top;
-            if index(hwnd) == Some(1) && y > (78.0 * k) as i32 { LRESULT(HTCLIENT as isize) } else { LRESULT(HTCAPTION as isize) }
-        }
-        WM_LBUTTONUP => {
-            let x = (lp.0 & 0xFFFF) as i16 as f32 / k;
-            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / k;
-            if index(hwnd) != Some(1) || y < 78.0 {
+        WM_LBUTTONDOWN => {
+            let Some(it) = find(hwnd) else { return LRESULT(0) };
+            if S.lock().unwrap().placing.is_some() {
                 return LRESULT(0);
             }
-            let key: u8 = if x < 120.0 { 0xB1 } else if x > 200.0 { 0xB0 } else { 0xB3 };
-            keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
-            keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
-            LRESULT(0)
-        }
-        WM_NCRBUTTONDOWN | WM_RBUTTONUP => {
-            if let Some(i) = index(hwnd) {
-                menu(hwnd, i);
+            let k = (it.w as f32 / BASE[it.kind].0 as f32).min(it.h as f32 / BASE[it.kind].1 as f32);
+            let mid = (it.h - (BASE[it.kind].1 as f32 * k) as i32) / 2;
+            let edge = (28.0 * scale()) as i32;
+            let corner = ((x < edge || x > it.w - edge) && (y < edge || y > it.h - edge)).then(|| (x > it.w / 2, y > it.h / 2));
+            // music buttons
+            if corner.is_none() && it.kind == 1 && (y - mid) as f32 > 78.0 * k {
+                let key: u8 = if x < it.w * 3 / 8 { 0xB1 } else if x > it.w * 5 / 8 { 0xB0 } else { 0xB3 };
+                keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
+                keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+                return LRESULT(0);
             }
-            LRESULT(0)
-        }
-        WM_ENTERSIZEMOVE => {
+            let mut from = POINT::default();
+            let _ = GetCursorPos(&mut from);
+            S.lock().unwrap().drag = Some(Drag { id: it.id, from, start: [it.x, it.y, it.w, it.h], corner });
+            SetCapture(hwnd);
             show_grid(hwnd);
-            LRESULT(0)
         }
-        WM_MOVING => {
-            let r = &mut *(lp.0 as *mut RECT);
-            let (wd, ht) = (r.right - r.left, r.bottom - r.top);
-            r.left = snap(r.left, wd, GetSystemMetrics(SM_CXSCREEN));
-            r.top = snap(r.top, ht, GetSystemMetrics(SM_CYSCREEN));
-            (r.right, r.bottom) = (r.left + wd, r.top + ht);
-            LRESULT(1)
+        WM_MOUSEMOVE => {
+            let Some(d) = S.lock().unwrap().drag else { return LRESULT(0) };
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let (dx, dy) = (p.x - d.from.x, p.y - d.from.y);
+            let [mut nx, mut ny, mut nw, mut nh] = d.start;
+            let (sw, sh) = screen();
+            let step = (20.0 * scale()) as i32;
+            match d.corner {
+                None => (nx, ny) = (snap(nx + dx, nw, sw), snap(ny + dy, nh, sh)),
+                Some((right, bottom)) => {
+                    nw = ((nw + if right { dx } else { -dx }) / step * step).clamp(step * 6, sw);
+                    nh = ((nh + if bottom { dy } else { -dy }) / step * step).clamp(step * 4, sh);
+                    if !right { nx = d.start[0] + d.start[2] - nw; }
+                    if !bottom { ny = d.start[1] + d.start[3] - nh; }
+                }
+            }
+            edit(d.id, |w| (w.x, w.y, w.w, w.h) = (nx, ny, nw, nh));
+            let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        WM_EXITSIZEMOVE => {
-            hide_grid();
-            if let Some(i) = index(hwnd) {
-                let mut r = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut r);
-                // main display only
-                let x = r.left.clamp(0, (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)).max(0));
-                let y = r.top.clamp(0, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)).max(0));
-                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                settle(hwnd);
-                { let mut s = S.lock().unwrap(); s.w[i].x = x; s.w[i].y = y; }
+        WM_LBUTTONUP => {
+            if S.lock().unwrap().drag.take().is_some() {
+                let _ = ReleaseCapture();
+                hide_grid();
                 save();
             }
-            LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        WM_RBUTTONUP => {
+            if let Some(it) = find(hwnd) {
+                menu(hwnd, &it);
+            }
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
+    LRESULT(0)
 }
