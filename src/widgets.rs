@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, keybd_event,
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const SIZE: [(i32, i32); 3] = [(420, 130), (320, 130), (240, 130)];
-const FONTS: [(&str, PCWSTR); 6] = [("Light", w!("Segoe UI Light")), ("Classic", w!("Georgia")), ("Mono", w!("Consolas")), ("Handwritten", w!("Segoe Script")), ("Bold", w!("Impact")), ("Modern", w!("Bahnschrift"))];
+const FONTS: [(&str, PCWSTR); 8] = [("Light", w!("Segoe UI Light")), ("Classic", w!("Georgia")), ("Mono", w!("Consolas")), ("Handwritten", w!("Segoe Script")), ("Bold", w!("Impact")), ("Modern", w!("Bahnschrift")), ("Gothic", w!("Pirata One")), ("Fraktur", w!("UnifrakturMaguntia"))];
 
 #[derive(Clone, Copy)]
 struct W { on: bool, x: i32, y: i32, font: usize, hwnd: isize }
@@ -75,6 +75,8 @@ unsafe fn carry() {
     }
 }
 
+pub fn is_light() -> bool { S.lock().unwrap().light }
+
 /// called by the dock: theme colour and what's playing
 pub fn sync(light: bool, title: &str, artist: &str, playing: bool) {
     let mut s = S.lock().unwrap();
@@ -115,6 +117,11 @@ fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
 fn scale() -> f32 { unsafe { (GetSystemMetrics(SM_CYSCREEN) as f32 / 1080.0).max(1.0) } }
 
 unsafe fn run() {
+    // bundled blackletter fonts (SIL Open Font License, from Google Fonts)
+    for f in [&include_bytes!("gothic.ttf")[..], &include_bytes!("fraktur.ttf")[..]] {
+        let n = 0u32;
+        let _ = AddFontMemResourceEx(f.as_ptr() as *const c_void, f.len() as u32, None, &n);
+    }
     let Ok(inst) = GetModuleHandleW(None) else { return };
     let class = w!("MarshallFlowWidget");
     let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
@@ -163,7 +170,8 @@ fn content(i: usize, s: &State) -> Vec<(String, f32, f32)> {
     match i {
         0 => {
             let day = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"][t.wDayOfWeek as usize % 7];
-            vec![(day.into(), 58.0, 14.0), (format!("{:02}  |  {:02}  |  {}", t.wDay, t.wMonth, t.wYear), 22.0, 90.0)]
+            let day = if s.w[0].font >= 6 { format!("{}{}", &day[..1], day[1..].to_lowercase()) } else { day.to_string() };
+            vec![(day, 58.0, 14.0), (format!("{:02}  |  {:02}  |  {}", t.wDay, t.wMonth, t.wYear), 22.0, 90.0)]
         }
         1 => {
             let title = if s.title.is_empty() { "Nothing playing".into() } else { s.title.clone() };
@@ -204,6 +212,15 @@ unsafe fn draw(i: usize, hwnd: HWND, lines: &[(String, f32, f32)], font: usize) 
         SelectObject(dc, of);
         let _ = DeleteObject(f);
     }
+    // the little cross that removes the widget
+    SetTextColor(dc, COLORREF(0x0090_9090));
+    let f = CreateFontW(-((20.0 * k) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
+    let of = SelectObject(dc, f);
+    let mut r = RECT { left: wd - (34.0 * k) as i32, top: (4.0 * k) as i32, right: wd - (10.0 * k) as i32, bottom: (32.0 * k) as i32 };
+    let mut t = wide("\u{00D7}");
+    DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, of);
+    let _ = DeleteObject(f);
     let _ = GdiFlush();
     let light = S.lock().unwrap().light;
     let (bg, fg, alpha) = if light { (235.0, 20.0, 205.0) } else { (22.0, 245.0, 195.0) };
@@ -268,16 +285,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32 - r.top;
-            if index(hwnd) == Some(1) && y > (78.0 * k) as i32 { LRESULT(HTCLIENT as isize) } else { LRESULT(HTCAPTION as isize) }
+            let x = (lp.0 & 0xFFFF) as i16 as i32 - r.left;
+            let cross = x > r.right - r.left - (40.0 * k) as i32 && y < (36.0 * k) as i32;
+            if cross || (index(hwnd) == Some(1) && y > (78.0 * k) as i32) { LRESULT(HTCLIENT as isize) } else { LRESULT(HTCAPTION as isize) }
         }
         WM_LBUTTONUP => {
             let x = (lp.0 & 0xFFFF) as i16 as f32 / k;
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / k;
+            let Some(i) = index(hwnd) else { return LRESULT(0) };
+            if y < 36.0 && x > SIZE[i].0 as f32 - 40.0 {
+                remove(i);
+                return LRESULT(0);
+            }
+            if i != 1 || y < 78.0 {
+                return LRESULT(0);
+            }
             let key: u8 = if x < 120.0 { 0xB1 } else if x > 200.0 { 0xB0 } else { 0xB3 };
             keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
             keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
             LRESULT(0)
         }
-        WM_NCRBUTTONUP | WM_RBUTTONUP => {
+        WM_NCRBUTTONDOWN | WM_RBUTTONUP => {
             if let Some(i) = index(hwnd) {
                 menu(hwnd, i);
             }

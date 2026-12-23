@@ -2015,6 +2015,13 @@ struct App {
 }
 
 unsafe fn launch_or_focus(it: &Item) {
+    if it.hwnd.is_some() {
+        let wins = picker::windows_of(&it.path);
+        if wins.len() > 1 {
+            picker::show(wins);
+            return;
+        }
+    }
     let fg = GetForegroundWindow();
     if it.hwnd.is_some() && !fg.0.is_null() && !IsIconic(fg).as_bool() {
         if let Some((p, _)) = exe_of(fg) {
@@ -3523,7 +3530,7 @@ impl App {
         let mut wins: Vec<HWND> = Vec::new();
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut wins as *mut Vec<HWND> as isize));
         if let Some(seen) = &self.seen {
-            if !data_dir().join("nomax.txt").exists() {
+            if data_dir().join("maximize.txt").exists() {
                 for &h in &wins {
                     let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
                     let resizable = style & WS_MAXIMIZEBOX.0 != 0 && style & WS_THICKFRAME.0 != 0;
@@ -3587,7 +3594,7 @@ impl App {
             ("Auto-hide", 5, self.autohide),
             ("Hide Windows taskbar", 6, self.hide_taskbar),
             ("Start with Windows", 7, self.autostart),
-            ("Open apps maximized", 10, !data_dir().join("nomax.txt").exists()),
+            ("Open apps maximized", 10, data_dir().join("maximize.txt").exists()),
             ("Show in screenshots/recording", 9, self.shot),
             ("Check for updates", 8, false),
             ("Optimize PC (free RAM)", 12, optimizer_on()),
@@ -3922,7 +3929,7 @@ impl App {
                 self.apply_size();
             }
             10 => {
-                let off = data_dir().join("nomax.txt");
+                let off = data_dir().join("maximize.txt");
                 if std::fs::remove_file(&off).is_err() {
                     let _ = std::fs::write(&off, "");
                 }
@@ -5304,7 +5311,7 @@ impl App {
             ("Auto-hide dock", self.autohide),
             ("Hide Windows taskbar", self.hide_taskbar),
             ("Start with Windows", self.autostart),
-            ("Open apps maximized", !data_dir().join("nomax.txt").exists()),
+            ("Open apps maximized", data_dir().join("maximize.txt").exists()),
             ("Lock dock", self.locked),
             ("Check for updates", false),
             ("Optimize PC (free RAM)", optimizer_on()),
@@ -6346,5 +6353,135 @@ mod winblur {
             let rgn = CreateRoundRectRgn(0, 0, now[2] + 1, now[3] + 1, now[4], now[4]);
             SetWindowRgn(h, rgn, true);
         }
+    }
+}
+
+/// Chooser shown when an app on the dock has several windows: press 1-9 or click; the cross closes one.
+mod picker {
+    use super::*;
+    use std::sync::Mutex;
+
+    static WINS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    static OPEN: AtomicIsize = AtomicIsize::new(0);
+    use std::sync::atomic::AtomicIsize;
+    const W: i32 = 420;
+    const ROW: i32 = 40;
+
+    fn k() -> f32 { unsafe { (GetSystemMetrics(SM_CYSCREEN) as f32 / 1080.0).max(1.0) } }
+    fn px(v: i32) -> i32 { (v as f32 * k()) as i32 }
+
+    pub unsafe fn windows_of(path: &str) -> Vec<HWND> {
+        let mut all: Vec<HWND> = Vec::new();
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut all as *mut Vec<HWND> as isize));
+        all.retain(|&h| exe_of(h).map(|(p, _)| p.eq_ignore_ascii_case(path)).unwrap_or(false));
+        // a stable order, so 1 and 2 don't swap places after switching
+        all.sort_by_key(|h| h.0 as isize);
+        all
+    }
+
+    pub unsafe fn show(wins: Vec<HWND>) {
+        close();
+        let Ok(inst) = GetModuleHandleW(None) else { return };
+        let class = w!("MarshallFlowPicker");
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
+        RegisterClassW(&wc);
+        let n = wins.len() as i32;
+        *WINS.lock().unwrap() = wins.iter().map(|h| h.0 as isize).collect();
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let (wd, ht) = (px(W), px(n * ROW + 16));
+        let x = (p.x - wd / 2).clamp(0, (GetSystemMetrics(SM_CXSCREEN) - wd).max(0));
+        let y = (p.y - ht - px(50)).max(0);
+        let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, class, w!(""), WS_POPUP, x, y, wd, ht, None, None, inst, None) else { return };
+        SetWindowRgn(h, CreateRoundRectRgn(0, 0, wd + 1, ht + 1, px(24), px(24)), true);
+        OPEN.store(h.0 as isize, Relaxed);
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetForegroundWindow(h);
+    }
+
+    unsafe fn close() {
+        let h = OPEN.swap(0, Relaxed);
+        if h != 0 {
+            let _ = DestroyWindow(HWND(h as *mut c_void));
+        }
+    }
+
+    unsafe fn go(i: usize) {
+        let target = WINS.lock().unwrap().get(i).copied();
+        let Some(t) = target else { return };
+        let t = HWND(t as *mut c_void);
+        if IsIconic(t).as_bool() {
+            let _ = ShowWindow(t, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(t);
+        close();
+    }
+
+    unsafe fn paint(h: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(h, &mut ps);
+        let light = widgets::is_light();
+        let (bg, fg) = if light { (0x00EB_EBEB, 0x0014_1414) } else { (0x0018_1616, 0x00F5_F5F5) };
+        let mut r = RECT::default();
+        let _ = GetClientRect(h, &mut r);
+        let brush = CreateSolidBrush(COLORREF(bg));
+        FillRect(dc, &r, brush);
+        let _ = DeleteObject(brush);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(fg));
+        let font = CreateFontW(-px(15), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+        let old = SelectObject(dc, font);
+        let wins = WINS.lock().unwrap().clone();
+        for (i, &t) in wins.iter().enumerate() {
+            let mut name = [0u16; 256];
+            let len = GetWindowTextW(HWND(t as *mut c_void), &mut name).max(0) as usize;
+            let top = px(8 + i as i32 * ROW);
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+            let mut line: Vec<u16> = format!("{}    {}", i + 1, String::from_utf16_lossy(&name[..len])).encode_utf16().collect();
+            let mut a = RECT { left: px(18), top, right: px(W - 52), bottom: top + px(ROW) };
+            DrawTextW(dc, &mut line, &mut a, flags);
+            let mut cross: Vec<u16> = "\u{2715}".encode_utf16().collect();
+            let mut b = RECT { left: px(W - 46), top, right: px(W - 10), bottom: top + px(ROW) };
+            DrawTextW(dc, &mut cross, &mut b, flags | DT_CENTER);
+        }
+        SelectObject(dc, old);
+        let _ = DeleteObject(font);
+        let _ = EndPaint(h, &ps);
+    }
+
+    unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match m {
+            WM_PAINT => paint(h),
+            WM_KEYDOWN => match wp.0 as u32 {
+                0x1B => close(),
+                c @ 0x31..=0x39 => go((c - 0x31) as usize),
+                c @ 0x61..=0x69 => go((c - 0x61) as usize), // number pad
+                _ => {}
+            },
+            WM_LBUTTONUP => {
+                let x = (lp.0 & 0xFFFF) as i16 as i32;
+                let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                let i = ((y - px(8)) / px(ROW)).max(0) as usize;
+                if x < px(W - 50) {
+                    go(i);
+                } else {
+                    let t = {
+                        let mut w = WINS.lock().unwrap();
+                        (i < w.len()).then(|| w.remove(i))
+                    };
+                    if let Some(t) = t {
+                        // ask it to close, so it can still prompt about unsaved work
+                        let _ = PostMessageW(HWND(t as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    close();
+                }
+            }
+            WM_ACTIVATE if wp.0 & 0xFFFF == 0 && OPEN.load(Relaxed) == h.0 as isize => {
+                OPEN.store(0, Relaxed);
+                let _ = DestroyWindow(h);
+            }
+            _ => return DefWindowProcW(h, m, wp, lp),
+        }
+        LRESULT(0)
     }
 }
