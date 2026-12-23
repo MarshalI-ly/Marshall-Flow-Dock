@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, ReleaseCapture, SetCapture, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const NAMES: [&str; 5] = ["Date", "Music", "Weather", "Photo", "GIF"];
@@ -18,9 +18,9 @@ const FONTS: [(&str, PCWSTR); 8] = [("Light", w!("Segoe UI Light")), ("Classic",
 
 #[derive(Clone, Default)]
 struct W { id: usize, kind: usize, x: i32, y: i32, w: i32, h: i32, font: usize, path: String, hwnd: isize }
-/// what the mouse is doing to a widget: corner is (right, bottom), None = moving
+/// what the mouse is doing to a widget
 #[derive(Clone, Copy)]
-struct Drag { id: usize, from: POINT, start: [i32; 4], corner: Option<(bool, bool)> }
+struct Drag { id: usize, from: POINT, start: [i32; 4], grab: (i32, i32) }
 struct State { list: Vec<W>, next: usize, light: bool, title: String, artist: String, playing: bool, weather: String, drag: Option<Drag>, placing: Option<(usize, bool)>, add: bool }
 static S: Mutex<State> = Mutex::new(State { list: Vec::new(), next: 1, light: false, title: String::new(), artist: String::new(), playing: false, weather: String::new(), drag: None, placing: None, add: false });
 
@@ -266,6 +266,70 @@ unsafe fn placing() {
     }
 }
 
+/// which side or corner is under the cursor
+fn grab_at(it: &W, x: i32, y: i32) -> (i32, i32) {
+    let e = (24.0 * scale()) as i32;
+    let side = |v: i32, len: i32| if v < e.min(len / 4) { -1 } else if v > len - e.min(len / 4) { 1 } else { 0 };
+    (side(x, it.w), side(y, it.h))
+}
+
+/// height / width of the picture, for photo and GIF widgets
+unsafe fn shape(path: &str) -> Option<f32> {
+    let mut img: *mut GpImage = std::ptr::null_mut();
+    GdipLoadImageFromFile(PCWSTR(wide(path).as_ptr()), &mut img);
+    if img.is_null() {
+        return None;
+    }
+    let (mut w, mut h) = (0u32, 0u32);
+    GdipGetImageWidth(img, &mut w);
+    GdipGetImageHeight(img, &mut h);
+    GdipDisposeImage(img);
+    (w > 0 && h > 0).then(|| h as f32 / w as f32)
+}
+
+/// follows the cursor itself: a window that isn't focused stops getting mouse messages once the cursor leaves it
+unsafe fn dragging(shapes: &mut HashMap<String, Option<f32>>) {
+    let Some(d) = S.lock().unwrap().drag else { return };
+    if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 {
+        S.lock().unwrap().drag = None;
+        hide_grid();
+        save();
+        return;
+    }
+    let Some(it) = S.lock().unwrap().list.iter().find(|w| w.id == d.id).cloned() else { return };
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let (dx, dy) = (p.x - d.from.x, p.y - d.from.y);
+    let [mut x, mut y, mut w, mut h] = d.start;
+    let (sw, sh) = screen();
+    let step = (20.0 * scale()) as i32;
+    let (gx, gy) = d.grab;
+    if (gx, gy) == (0, 0) {
+        (x, y) = (snap(x + dx, w, sw), snap(y + dy, h, sh));
+    } else {
+        w = ((w + gx * dx) / step * step).clamp(step * 5, sw);
+        h = ((h + gy * dy) / step * step).clamp(step * 4, sh);
+        if it.kind >= 3 {
+            // the frame keeps the picture's shape, so nothing gets cut off
+            if let Some(r) = *shapes.entry(it.path.clone()).or_insert_with(|| shape(&it.path)) {
+                if gx == 0 {
+                    w = (h as f32 / r) as i32;
+                } else {
+                    h = (w as f32 * r) as i32;
+                }
+            }
+        }
+        if gx < 0 {
+            x = d.start[0] + d.start[2] - w;
+        }
+        if gy < 0 {
+            y = d.start[1] + d.start[3] - h;
+        }
+    }
+    edit(d.id, |e| (e.x, e.y, e.w, e.h) = (x, y, w, h));
+    let _ = SetWindowPos(HWND(it.hwnd as *mut c_void), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 unsafe fn image(cache: &mut HashMap<String, (usize, u32)>, path: &str) -> (usize, u32) {
     *cache.entry(path.to_string()).or_insert_with(|| {
         let mut img: *mut GpImage = std::ptr::null_mut();
@@ -295,6 +359,7 @@ unsafe fn run() {
     let mut images: HashMap<String, (usize, u32)> = HashMap::new();
     let mut shown: HashMap<usize, (isize, String)> = HashMap::new();
     let start = std::time::Instant::now();
+    let mut shapes: HashMap<String, Option<f32>> = HashMap::new();
     let mut msg = MSG::default();
     loop {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -313,6 +378,7 @@ unsafe fn run() {
             }
             keep
         });
+        dragging(&mut shapes);
         let mut animated = false;
         for id in ids {
             let (mut w, light, lines) = {
@@ -333,6 +399,14 @@ unsafe fn run() {
             let mut img = (0usize, 1u32);
             if w.kind >= 3 {
                 img = image(&mut images, &w.path);
+                // give the frame the picture's shape (new widget, or picture changed)
+                if let Some(r) = *shapes.entry(w.path.clone()).or_insert_with(|| shape(&w.path)) {
+                    let h = ((w.w as f32 * r) as i32).max(1);
+                    if (h - w.h).abs() > 2 {
+                        edit(id, |e| e.h = h);
+                        w.h = h;
+                    }
+                }
             }
             let frame = (start.elapsed().as_millis() / 80) as u32 % img.1;
             animated |= img.1 > 1;
@@ -350,7 +424,7 @@ unsafe fn run() {
             }
         }
         placing();
-        let busy = S.lock().unwrap().placing.is_some();
+        let busy = { let s = S.lock().unwrap(); s.placing.is_some() || s.drag.is_some() };
         MsgWaitForMultipleObjects(None, false, if busy { 10 } else if animated { 40 } else { 100 }, QS_ALLINPUT);
     }
 }
@@ -408,7 +482,7 @@ unsafe fn draw(it: &W, hwnd: HWND, light: bool, lines: &[(String, f32, f32)], im
             let inside = (rad - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
             if it.kind >= 3 {
                 let cut = |s: u32| (((*p >> s) & 255) as f32 * inside) as u32;
-                *p = cut(24) << 24 | cut(16) << 16 | cut(8) << 8 | cut(0);
+                *p = cut(24).max(1) << 24 | cut(16) << 16 | cut(8) << 8 | cut(0);
                 continue;
             }
             let c = ((*p >> 8) & 255) as f32 / 255.0;
@@ -418,7 +492,7 @@ unsafe fn draw(it: &W, hwnd: HWND, light: bool, lines: &[(String, f32, f32)], im
                 (a, (fg * a / 255.0) as u32)
             } else {
                 let a = (alpha + (255.0 - alpha) * c) * inside;
-                (a, ((bg + (fg - bg) * c) * a / 255.0) as u32)
+                (a.max(1.0), ((bg + (fg - bg) * c) * a / 255.0) as u32)
             };
             *p = ((a as u32) << 24) | (v << 16) | (v << 8) | v;
         }
@@ -480,10 +554,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             let k = (it.w as f32 / BASE[it.kind].0 as f32).min(it.h as f32 / BASE[it.kind].1 as f32);
             let mid = (it.h - (BASE[it.kind].1 as f32 * k) as i32) / 2;
-            let edge = (28.0 * scale()) as i32;
-            let corner = ((x < edge || x > it.w - edge) && (y < edge || y > it.h - edge)).then(|| (x > it.w / 2, y > it.h / 2));
+            let grab = grab_at(&it, x, y);
             // music buttons
-            if corner.is_none() && it.kind == 1 && (y - mid) as f32 > 78.0 * k {
+            if grab == (0, 0) && it.kind == 1 && (y - mid) as f32 > 78.0 * k {
                 let key: u8 = if x < it.w * 3 / 8 { 0xB1 } else if x > it.w * 5 / 8 { 0xB0 } else { 0xB3 };
                 keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
                 keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
@@ -491,36 +564,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             let mut from = POINT::default();
             let _ = GetCursorPos(&mut from);
-            S.lock().unwrap().drag = Some(Drag { id: it.id, from, start: [it.x, it.y, it.w, it.h], corner });
-            SetCapture(hwnd);
+            S.lock().unwrap().drag = Some(Drag { id: it.id, from, start: [it.x, it.y, it.w, it.h], grab });
             show_grid(hwnd);
         }
-        WM_MOUSEMOVE => {
-            let Some(d) = S.lock().unwrap().drag else { return LRESULT(0) };
+        WM_SETCURSOR => {
+            let Some(it) = find(hwnd) else { return LRESULT(0) };
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
-            let (dx, dy) = (p.x - d.from.x, p.y - d.from.y);
-            let [mut nx, mut ny, mut nw, mut nh] = d.start;
-            let (sw, sh) = screen();
-            let step = (20.0 * scale()) as i32;
-            match d.corner {
-                None => (nx, ny) = (snap(nx + dx, nw, sw), snap(ny + dy, nh, sh)),
-                Some((right, bottom)) => {
-                    nw = ((nw + if right { dx } else { -dx }) / step * step).clamp(step * 6, sw);
-                    nh = ((nh + if bottom { dy } else { -dy }) / step * step).clamp(step * 4, sh);
-                    if !right { nx = d.start[0] + d.start[2] - nw; }
-                    if !bottom { ny = d.start[1] + d.start[3] - nh; }
-                }
-            }
-            edit(d.id, |w| (w.x, w.y, w.w, w.h) = (nx, ny, nw, nh));
-            let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        WM_LBUTTONUP => {
-            if S.lock().unwrap().drag.take().is_some() {
-                let _ = ReleaseCapture();
-                hide_grid();
-                save();
-            }
+            let id = match grab_at(&it, p.x - it.x, p.y - it.y) {
+                (0, 0) => IDC_SIZEALL,
+                (0, _) => IDC_SIZENS,
+                (_, 0) => IDC_SIZEWE,
+                (a, b) if a == b => IDC_SIZENWSE,
+                _ => IDC_SIZENESW,
+            };
+            SetCursor(LoadCursorW(None, id).unwrap_or_default());
+            return LRESULT(1);
         }
         WM_RBUTTONUP => {
             if let Some(it) = find(hwnd) {
