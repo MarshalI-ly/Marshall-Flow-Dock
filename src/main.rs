@@ -57,7 +57,7 @@ const MARGIN_BOTTOM: f32 = 10.0;
 const HEAD: f32 = 36.0; // headroom above the dock for the hover pop
 const MARGIN_X: f32 = 24.0;
 const WIN_H: f32 = BODY_H + MARGIN_BOTTOM + HEAD;
-const MAX_SCALE: f32 = 1.2;
+const MAX_SCALE: f32 = 1.45;
 const SIGMA: f32 = 50.0;
 const MAX_ITEMS: usize = 96;
 const PUCK: f32 = 48.0;
@@ -2400,7 +2400,8 @@ impl App {
             }
             let cx = if dragged { self.drag_cx } else { lefts[i] + it.dx + ICON * u / 2.0 };
             let wd = ICON * u * it.scale;
-            let lift = if dragged { 8.0 * u } else { 0.0 };
+            // hovered icons rise as well as grow
+            let lift = if dragged { 8.0 * u } else { (it.scale - 1.0).max(0.0) * 22.0 * u };
             apps.push(rr([cx - wd / 2.0, base - wd - lift, wd, wd]));
             if it.hwnd.is_some() {
                 bars.push(rr([cx - 9.0 * u, by + 54.0 * u, 18.0 * u, 3.0 * u]));
