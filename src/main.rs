@@ -5367,7 +5367,7 @@ impl App {
                     for (k, name) in ["Date", "Music", "Weather"].iter().enumerate() {
                         let x = 14.0 + k as f32 * 128.0;
                         text(name, font, 17.0, 255, [x, 252.0 + 14.0, 120.0, 28.0], DT_CENTER);
-                        let state = if widgets::is_on(k) { "On desktop \u{2713}" } else { "Drag to desktop" };
+                        let state = if widgets::is_on(k) { "\u{00D7}  Remove" } else { "Drag to desktop" };
                         text(state, font, 11.0, 170, [x, 252.0 + 46.0, 120.0, 20.0], DT_CENTER);
                     }
                 }

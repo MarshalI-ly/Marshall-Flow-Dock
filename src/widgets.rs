@@ -35,6 +35,9 @@ fn remove(i: usize) {
 
 /// the mouse went down on this widget's tile in the top panel
 pub fn pick_up(i: usize) {
+    if is_on(i) {
+        return remove(i);
+    }
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };
     S.lock().unwrap().carry = Some((i, p));
@@ -67,7 +70,7 @@ unsafe fn carry() {
         let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let _ = SetWindowPos(h, if held { HWND_TOPMOST } else { HWND_NOTOPMOST }, x, y, 0, 0, flags);
         if !held {
-            let _ = SetWindowPos(h, HWND_BOTTOM, x, y, 0, 0, flags);
+            settle(h);
         }
     }
     if dragged && !held {
@@ -141,13 +144,10 @@ unsafe fn run() {
                 (s.w[i], format!("{}{}{lines:?}", s.light, s.w[i].font), lines)
             };
             if w.on && w.hwnd == 0 {
-                // owned by the desktop, so Show Desktop doesn't hide it
-                let desk = FindWindowW(w!("Progman"), None).unwrap_or_default();
-                let Ok(h) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, w.x, w.y, 1, 1, desk, None, inst, None) else { continue };
+                let Ok(h) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, w.x, w.y, 1, 1, None, None, inst, None) else { continue };
                 w.hwnd = h.0 as isize;
                 S.lock().unwrap().w[i].hwnd = w.hwnd;
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                 last[i].clear();
             } else if !w.on && w.hwnd != 0 {
                 let _ = DestroyWindow(HWND(w.hwnd as *mut c_void));
@@ -158,10 +158,43 @@ unsafe fn run() {
                 draw(i, HWND(w.hwnd as *mut c_void), &lines, w.font);
                 last[i] = key;
             }
+            if w.on && S.lock().unwrap().carry.is_none() {
+                settle(HWND(w.hwnd as *mut c_void));
+            }
         }
         let busy = S.lock().unwrap().carry.is_some();
         MsgWaitForMultipleObjects(None, false, if busy { 10 } else { 100 }, QS_ALLINPUT);
     }
+}
+
+/// the window that shows the desktop icons (Progman, or a WorkerW)
+unsafe fn desktop() -> HWND {
+    let progman = FindWindowW(w!("Progman"), None).unwrap_or_default();
+    if FindWindowExW(progman, None, w!("SHELLDLL_DefView"), None).is_ok() {
+        return progman;
+    }
+    let mut after = HWND::default();
+    while let Ok(wk) = FindWindowExW(None, after, w!("WorkerW"), None) {
+        if FindWindowExW(wk, None, w!("SHELLDLL_DefView"), None).is_ok() {
+            return wk;
+        }
+        after = wk;
+    }
+    progman
+}
+
+/// directly above the desktop: behind every app, never behind the wallpaper (also after Show Desktop)
+unsafe fn settle(h: HWND) {
+    let above = GetWindow(desktop(), GW_HWNDPREV).unwrap_or_default();
+    if above == h {
+        return;
+    }
+    let topmost = !above.is_invalid() && GetWindowLongW(above, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+    let after = if above.is_invalid() || topmost { HWND_TOP } else { above };
+    if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+        let _ = SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    let _ = SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 /// (text, size, top)
@@ -212,15 +245,6 @@ unsafe fn draw(i: usize, hwnd: HWND, lines: &[(String, f32, f32)], font: usize) 
         SelectObject(dc, of);
         let _ = DeleteObject(f);
     }
-    // the little cross that removes the widget
-    SetTextColor(dc, COLORREF(0x0090_9090));
-    let f = CreateFontW(-((20.0 * k) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
-    let of = SelectObject(dc, f);
-    let mut r = RECT { left: wd - (34.0 * k) as i32, top: (4.0 * k) as i32, right: wd - (10.0 * k) as i32, bottom: (32.0 * k) as i32 };
-    let mut t = wide("\u{00D7}");
-    DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, of);
-    let _ = DeleteObject(f);
     let _ = GdiFlush();
     let light = S.lock().unwrap().light;
     let (bg, fg, alpha) = if light { (235.0, 20.0, 205.0) } else { (22.0, 245.0, 195.0) };
@@ -285,19 +309,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32 - r.top;
-            let x = (lp.0 & 0xFFFF) as i16 as i32 - r.left;
-            let cross = x > r.right - r.left - (40.0 * k) as i32 && y < (36.0 * k) as i32;
-            if cross || (index(hwnd) == Some(1) && y > (78.0 * k) as i32) { LRESULT(HTCLIENT as isize) } else { LRESULT(HTCAPTION as isize) }
+            if index(hwnd) == Some(1) && y > (78.0 * k) as i32 { LRESULT(HTCLIENT as isize) } else { LRESULT(HTCAPTION as isize) }
         }
         WM_LBUTTONUP => {
             let x = (lp.0 & 0xFFFF) as i16 as f32 / k;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / k;
-            let Some(i) = index(hwnd) else { return LRESULT(0) };
-            if y < 36.0 && x > SIZE[i].0 as f32 - 40.0 {
-                remove(i);
-                return LRESULT(0);
-            }
-            if i != 1 || y < 78.0 {
+            if index(hwnd) != Some(1) || y < 78.0 {
                 return LRESULT(0);
             }
             let key: u8 = if x < 120.0 { 0xB1 } else if x > 200.0 { 0xB0 } else { 0xB3 };
@@ -318,7 +335,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // main display only
                 let x = r.left.clamp(0, (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)).max(0));
                 let y = r.top.clamp(0, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)).max(0));
-                let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                settle(hwnd);
                 { let mut s = S.lock().unwrap(); s.w[i].x = x; s.w[i].y = y; }
                 save();
             }
