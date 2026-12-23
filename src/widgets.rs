@@ -7,6 +7,8 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
+use windows::Win32::Media::Audio::{eMultimedia, eRender, Endpoints::IAudioMeterInformation, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LBUTTON, VK_RBUTTON};
@@ -330,6 +332,96 @@ unsafe fn dragging(shapes: &mut HashMap<String, Option<f32>>) {
     let _ = SetWindowPos(HWND(it.hwnd as *mut c_void), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+const SIDE: usize = 256;
+
+/// a tall enough music widget gets the disc and visualizer; returns its scale
+fn big(it: &W) -> Option<f32> {
+    let k = it.w as f32 / 320.0;
+    (it.kind == 1 && it.h as f32 >= 260.0 * k).then_some(k)
+}
+
+/// how loud the PC is right now, 0..1
+unsafe fn peak(meter: &mut Option<IAudioMeterInformation>) -> f32 {
+    if meter.is_none() {
+        *meter = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia))
+            .and_then(|d| d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None))
+            .ok();
+    }
+    match meter.as_ref().map(|m| m.GetPeakValue()) {
+        Some(Ok(v)) => v,
+        _ => {
+            *meter = None; // the output device changed
+            0.0
+        }
+    }
+}
+
+/// the song's cover, centre-cropped to a square; a music note colour if there is none
+unsafe fn load_cover() -> Vec<u32> {
+    let mut px = vec![0xFF3A_3A46u32; SIDE * SIDE];
+    let path = wide(&crate::data_dir().join("cover.img").to_string_lossy());
+    let mut img: *mut GpImage = std::ptr::null_mut();
+    GdipLoadImageFromFile(PCWSTR(path.as_ptr()), &mut img);
+    if img.is_null() {
+        return px;
+    }
+    let (mut w, mut h) = (0u32, 0u32);
+    GdipGetImageWidth(img, &mut w);
+    GdipGetImageHeight(img, &mut h);
+    let mut surface: *mut GpBitmap = std::ptr::null_mut();
+    let n = SIDE as i32;
+    GdipCreateBitmapFromScan0(n, n, n * 4, 0x000E_200B, Some(px.as_mut_ptr() as *const u8), &mut surface);
+    let mut g: *mut GpGraphics = std::ptr::null_mut();
+    GdipGetImageGraphicsContext(surface as *mut GpImage, &mut g);
+    let z = n as f32 / w.min(h).max(1) as f32;
+    let (dw, dh) = ((w as f32 * z) as i32, (h as f32 * z) as i32);
+    GdipDrawImageRectI(g, img, (n - dw) / 2, (n - dh) / 2, dw, dh);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage(surface as *mut GpImage);
+    GdipDisposeImage(img);
+    px
+}
+
+/// spinning disc and bouncing bars, painted over the finished panel
+fn disc(px: &mut [u32], it: &W, k: f32, cover: &[u32], angle: f32, bars: &[f32; 24], fg: u32) {
+    let (wd, ht) = (it.w as f32, it.h as f32);
+    let r = ((wd - 60.0 * k).min(ht - 175.0 * k) / 2.0).max(10.0);
+    let (cx, cy) = (wd / 2.0, (ht - 155.0 * k) / 2.0);
+    let (sin, cos) = angle.sin_cos();
+    let grey = |v: u32| 0xFF00_0000 | v << 16 | v << 8 | v;
+    for y in (cy - r).max(0.0) as i32..((cy + r) as i32 + 1).min(it.h) {
+        for x in (cx - r).max(0.0) as i32..((cx + r) as i32 + 1).min(it.w) {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let d = (dx * dx + dy * dy).sqrt() / r;
+            if d > 1.0 {
+                continue;
+            }
+            px[(y * it.w + x) as usize] = if d < 0.07 {
+                grey(12) // spindle hole
+            } else if d < 0.66 {
+                let at = |v: f32| (((v / (r * 0.66) + 1.0) * 0.5 * SIDE as f32) as usize).min(SIDE - 1);
+                cover[at(dy * cos - dx * sin) * SIDE + at(dx * cos + dy * sin)] | 0xFF00_0000
+            } else {
+                // vinyl grooves with a soft moving shine
+                let shine = (dy.atan2(dx) * 2.0 + 1.0).cos().max(0.0).powi(6) * 34.0;
+                grey((14.0 + if (d * r / 3.0) as i32 % 2 == 0 { 9.0 } else { 0.0 } + shine) as u32)
+            };
+        }
+    }
+    let slot = (wd - 48.0 * k) / 24.0;
+    let bottom = ht - 126.0 * k;
+    for (i, v) in bars.iter().enumerate() {
+        let tall = 3.0 * k + v.min(1.0) * 24.0 * k;
+        let left = (24.0 * k + i as f32 * slot) as i32;
+        for y in (bottom - tall).max(0.0) as i32..(bottom as i32).min(it.h) {
+            for x in left..(left + (slot * 0.6).max(1.0) as i32).min(it.w) {
+                px[(y * it.w + x) as usize] = grey(fg);
+            }
+        }
+    }
+}
+
 unsafe fn image(cache: &mut HashMap<String, (usize, u32)>, path: &str) -> (usize, u32) {
     *cache.entry(path.to_string()).or_insert_with(|| {
         let mut img: *mut GpImage = std::ptr::null_mut();
@@ -348,6 +440,12 @@ unsafe fn run() {
         let n = 0u32;
         let _ = AddFontMemResourceEx(f.as_ptr() as *const c_void, f.len() as u32, None, &n);
     }
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let mut meter = None;
+    let mut bars = [0.0f32; 24];
+    let mut angle = 0.0f32;
+    let mut cover: Vec<u32> = Vec::new();
+    let mut cover_at = None;
     let mut token = 0usize;
     let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
     GdiplusStartup(&mut token, &input, std::ptr::null_mut());
@@ -380,6 +478,24 @@ unsafe fn run() {
         });
         dragging(&mut shapes);
         let mut animated = false;
+        let (any_big, playing) = { let s = S.lock().unwrap(); (s.list.iter().any(|w| big(w).is_some()), s.playing) };
+        if any_big {
+            let loud = if playing { peak(&mut meter) } else { 0.0 };
+            let t = start.elapsed().as_secs_f32();
+            for (i, b) in bars.iter_mut().enumerate() {
+                let wave = 0.3 + 0.7 * ((i as f32 * 1.7 + t * 7.0).sin() * (i as f32 * 0.6 - t * 4.0).cos()).abs();
+                *b = (loud * wave * 1.3).max(*b * 0.75);
+            }
+            if playing {
+                angle = (angle + 0.045) % std::f32::consts::TAU;
+            }
+            animated = playing || bars.iter().any(|b| *b > 0.02);
+            let at = std::fs::metadata(crate::data_dir().join("cover.img")).and_then(|m| m.modified()).ok();
+            if cover.is_empty() || at != cover_at {
+                cover_at = at;
+                cover = load_cover();
+            }
+        }
         for id in ids {
             let (mut w, light, lines) = {
                 let s = S.lock().unwrap();
@@ -410,11 +526,13 @@ unsafe fn run() {
             }
             let frame = (start.elapsed().as_millis() / 80) as u32 % img.1;
             animated |= img.1 > 1;
-            let key = format!("{light}{}{}x{}{frame}{lines:?}", w.font, w.w, w.h);
+            let music = big(&w).map(|_| (cover.as_slice(), angle, bars));
+            let moving = if music.is_some() { format!("{angle}{bars:?}{cover_at:?}") } else { String::new() };
+            let key = format!("{light}{}{}x{}{frame}{moving}{lines:?}", w.font, w.w, w.h);
             let h = HWND(w.hwnd as *mut c_void);
             if let Some(v) = shown.get_mut(&id) {
                 if v.1 != key {
-                    draw(&w, h, light, &lines, img.0 as *mut GpImage, frame);
+                    draw(&w, h, light, &lines, img.0 as *mut GpImage, frame, music);
                     v.1 = key;
                 }
             }
@@ -430,7 +548,7 @@ unsafe fn run() {
 }
 
 /// GDI+ paints the picture, GDI paints a white-on-black text mask that is tinted over a rounded panel
-unsafe fn draw(it: &W, hwnd: HWND, light: bool, lines: &[(String, f32, f32)], img: *mut GpImage, frame: u32) {
+unsafe fn draw(it: &W, hwnd: HWND, light: bool, lines: &[(String, f32, f32)], img: *mut GpImage, frame: u32, music: Option<(&[u32], f32, [f32; 24])>) {
     let (wd, ht) = (it.w.max(1), it.h.max(1));
     let k = (wd as f32 / BASE[it.kind].0 as f32).min(ht as f32 / BASE[it.kind].1 as f32);
     let dc = CreateCompatibleDC(None);
@@ -441,14 +559,17 @@ unsafe fn draw(it: &W, hwnd: HWND, light: bool, lines: &[(String, f32, f32)], im
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, COLORREF(0x00FF_FFFF));
     let px = std::slice::from_raw_parts_mut(bits as *mut u32, (wd * ht) as usize);
-    for (text, size, top) in lines {
+    let k = big(it).unwrap_or(k);
+    for (n, (text, size, top)) in lines.iter().enumerate() {
         if text.is_empty() {
             continue;
         }
         let f = CreateFontW(-((size * k) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, FONTS[it.font].1);
         let of = SelectObject(dc, f);
         let mid = (ht - (BASE[it.kind].1 as f32 * k) as i32) / 2;
-        let mut r = RECT { left: (14.0 * k) as i32, top: mid + (top * k) as i32, right: wd - (14.0 * k) as i32, bottom: ht };
+        // the big layout puts title, artist and buttons under the disc
+        let y = if big(it).is_some() { ht - ([116.0, 90.0, 50.0][n.min(2)] * k) as i32 } else { mid + (top * k) as i32 };
+        let mut r = RECT { left: (14.0 * k) as i32, top: y, right: wd - (14.0 * k) as i32, bottom: ht };
         let mut t: Vec<u16> = text.encode_utf16().collect();
         DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(dc, of);
@@ -496,6 +617,9 @@ unsafe fn draw(it: &W, hwnd: HWND, light: bool, lines: &[(String, f32, f32)], im
             };
             *p = ((a as u32) << 24) | (v << 16) | (v << 8) | v;
         }
+    }
+    if let (Some(k), Some((cover, angle, bars))) = (big(it), music) {
+        disc(px, it, k, cover, angle, &bars, fg as u32);
     }
     let size = SIZE { cx: wd, cy: ht };
     let zero = POINT::default();
@@ -556,7 +680,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mid = (it.h - (BASE[it.kind].1 as f32 * k) as i32) / 2;
             let grab = grab_at(&it, x, y);
             // music buttons
-            if grab == (0, 0) && it.kind == 1 && (y - mid) as f32 > 78.0 * k {
+            let buttons = match big(&it) {
+                Some(b) => y as f32 > it.h as f32 - 56.0 * b,
+                None => (y - mid) as f32 > 78.0 * k,
+            };
+            if grab == (0, 0) && it.kind == 1 && buttons {
                 let key: u8 = if x < it.w * 3 / 8 { 0xB1 } else if x > it.w * 5 / 8 { 0xB0 } else { 0xB3 };
                 keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
                 keybd_event(key, 0, KEYEVENTF_KEYUP, 0);

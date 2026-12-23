@@ -1037,6 +1037,40 @@ enum MediaCmd {
     Prev,
 }
 
+/// keeps cover.img matching the current song, for the music widget's disc
+fn save_cover<S: CoverSource>(session: &S, title: &str) {
+    static DONE: std::sync::Mutex<(String, bool)> = std::sync::Mutex::new((String::new(), false));
+    let mut done = DONE.lock().unwrap();
+    let file = data_dir().join("cover.img");
+    if done.0 != title {
+        *done = (title.to_string(), false);
+        let _ = std::fs::remove_file(&file);
+    }
+    // some apps publish the picture a moment after the title, so keep trying until it lands
+    if !done.1 {
+        if let Some(bytes) = session.cover() {
+            done.1 = std::fs::write(&file, bytes).is_ok();
+        }
+    }
+}
+
+trait CoverSource {
+    fn cover(&self) -> Option<Vec<u8>>;
+}
+
+impl CoverSource for windows::Media::Control::GlobalSystemMediaTransportControlsSession {
+    fn cover(&self) -> Option<Vec<u8>> {
+        use windows::Storage::Streams::DataReader;
+        let stream = self.TryGetMediaPropertiesAsync().ok()?.get().ok()?.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+        let size = stream.Size().ok()?.min(8_000_000) as u32;
+        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
+        reader.LoadAsync(size).ok()?.get().ok()?;
+        let mut bytes = vec![0u8; size as usize];
+        reader.ReadBytes(&mut bytes).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    }
+}
+
 fn media_read(mgr: &SessionMgr) -> Media {
     let mut m = Media::default();
     if let Ok(s) = mgr.GetCurrentSession() {
@@ -1052,6 +1086,7 @@ fn media_read(mgr: &SessionMgr) -> Media {
             }
         }
         m.has = !m.title.is_empty();
+        save_cover(&s, &m.title);
     }
     m
 }
