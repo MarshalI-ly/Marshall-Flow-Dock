@@ -315,7 +315,9 @@ float4 ps_glass(VSO i) : SV_Target {
     float disp  = 0.14;                       // <- tweak: chromatic dispersion
 
     float3 col;
-    if (opts.z > 0.5) {
+    if (opts.z > 1.5) {
+        col = float3(0.16, 0.18, 0.24);
+    } else if (opts.z > 0.5) {
         // (1)+(3) captured backdrop, frosted
         float fr = 7.0;                       // <- tweak: frost radius
         col.r = frost(p + off * (1.0 + disp), fr).r;
@@ -372,6 +374,7 @@ float4 ps_glass(VSO i) : SV_Target {
     col = lerp(col, rimc.rgb, saturate(rw) * rimc.a);
 
     float a = cover;
+    if (opts.z > 1.5) a *= saturate((opts.y > 0.5 ? 0.45 : 0.38) + rw * 0.6 + tint.a * 0.3);
     return float4(saturate(col) * a, a);
 }
 "#;
@@ -2563,6 +2566,10 @@ impl App {
         let (w, h) = (self.win_w as f32, self.win_h as f32);
         ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
         ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+        let full = self.puck || self.lmode;
+        let area = if full { [0.0, 0.0, w, h] } else { l.body };
+        let radius = if self.lmode { 22.0 * u } else if self.puck { w / 2.0 } else { RADIUS * u };
+        winblur::place(self.hwnd, area, radius, winblur::on() && !self.hidden);
         if self.hidden {
             let _ = g.sc.Present(1, DXGI_PRESENT(0));
             return;
@@ -2581,7 +2588,7 @@ impl App {
             rect: [0.0, 0.0, w, h],
             win: [w, h, 0.0, 0.0],
             body: if self.puck || self.lmode { [0.0, 0.0, w, h] } else { l.body },
-            opts: [if self.lmode { 22.0 * u } else if self.puck { w / 2.0 } else { RADIUS * u }, if self.light { 1.0 } else { 0.0 }, if g.has_bd { 1.0 } else { 0.0 }, mouse],
+            opts: [if self.lmode { 22.0 * u } else if self.puck { w / 2.0 } else { RADIUS * u }, if self.light { 1.0 } else { 0.0 }, if winblur::on() { 2.0 } else if g.has_bd { 1.0 } else { 0.0 }, mouse],
             tint: user_tint(),
             rimc: user_rim(),
         };
@@ -3584,6 +3591,7 @@ impl App {
             ("Show in screenshots/recording", 9, self.shot),
             ("Check for updates", 8, false),
             ("Optimize PC (free RAM)", 12, optimizer_on()),
+            ("See-through blur", 40, winblur::on()),
             (if self.light { "Dark glass" } else { "Light glass" }, 3, false),
             ("Quit Marshall Flow", 4, false),
         ]);
@@ -3883,6 +3891,15 @@ impl App {
                 self.apply_taskbar();
             }
             8 => self.start_check(),
+            40 => {
+                winblur::toggle();
+                self.island_stale();
+                // live glass hides the dock from captures, so blur mode turns it off
+                if winblur::on() && !self.shot {
+                    let _ = std::fs::remove_file(data_dir().join("liveglass.txt"));
+                    self.set_popup(Popup::Message("See-through blur".into(), "Quit and reopen Marshall Flow so it shows in screenshots.".into()));
+                }
+            }
             12 => {
                 if optimizer_on() {
                     self.start_optimize(false);
@@ -4657,7 +4674,7 @@ unsafe fn clip_write(owner: HWND, text: &str) {
 }
 
 /// commands shown as toggles in Settings (same numbers as the right-click menu)
-const ISL_TOGGLES: [u32; 7] = [5, 6, 7, 10, 11, 8, 12];
+const ISL_TOGGLES: [u32; 8] = [5, 6, 7, 10, 11, 8, 12, 40];
 
 struct Island {
     hwnd: HWND,
@@ -4956,7 +4973,7 @@ impl App {
         let key = format!(
             "{}|{:?}|{}|{}|{}|{}|{:?}|{}{}{}{}{}",
             clock_strings().0, battery(), m.title, m.artist, m.playing, self.nets.len(), self.vol,
-            self.light, self.autohide, self.hide_taskbar, self.autostart, self.locked as u8 + 2 * optimizer_on() as u8 + 4 * widgets::is_on(0) as u8 + 8 * widgets::is_on(1) as u8 + 16 * widgets::is_on(2) as u8
+            self.light, self.autohide, self.hide_taskbar, self.autostart, self.locked as u8 + 2 * optimizer_on() as u8 + 4 * widgets::is_on(0) as u8 + 8 * widgets::is_on(1) as u8 + 16 * widgets::is_on(2) as u8 + 32 * winblur::on() as u8
         );
         if let Some(i) = self.isl.as_mut() {
             if i.key != key {
@@ -5283,7 +5300,7 @@ impl App {
         let bat = battery();
         let m = self.media.lock().map(|g| g.clone()).unwrap_or_default();
         let (vol, nets, busy) = (self.vol, self.nets.clone(), self.wifi_rx.is_some());
-        let toggles: [(&str, bool); 7] = [
+        let toggles: [(&str, bool); 8] = [
             ("Auto-hide dock", self.autohide),
             ("Hide Windows taskbar", self.hide_taskbar),
             ("Start with Windows", self.autostart),
@@ -5291,6 +5308,7 @@ impl App {
             ("Lock dock", self.locked),
             ("Check for updates", false),
             ("Optimize PC (free RAM)", optimizer_on()),
+            ("See-through blur", winblur::on()),
         ];
 
         // the small pill: the Marshall wordmark
@@ -6237,4 +6255,96 @@ unsafe fn run() -> Result<()> {
         DispatchMessageW(&m);
     }
     Ok(())
+}
+
+/// Windows' own blur, on a plain window kept right under the dock. Nothing copies the screen, so captures still work.
+mod winblur {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering::Relaxed};
+    use windows::core::{s, w};
+    use windows::Win32::Foundation::*;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    static ON: AtomicU8 = AtomicU8::new(2); // 2 = not read yet
+    static WIN: AtomicIsize = AtomicIsize::new(0);
+
+    fn file() -> std::path::PathBuf { super::data_dir().join("winblur.txt") }
+
+    pub fn on() -> bool {
+        let v = ON.load(Relaxed);
+        if v < 2 {
+            return v == 1;
+        }
+        let v = file().exists();
+        ON.store(v as u8, Relaxed);
+        v
+    }
+
+    pub fn toggle() {
+        let v = !on();
+        ON.store(v as u8, Relaxed);
+        if v {
+            let _ = std::fs::write(file(), "1");
+        } else {
+            let _ = std::fs::remove_file(file());
+        }
+    }
+
+    #[repr(C)]
+    struct Accent { state: u32, flags: u32, color: u32, anim: u32 }
+    #[repr(C)]
+    struct Attr { attr: u32, data: *mut c_void, size: usize }
+
+    unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if m == WM_NCHITTEST {
+            return LRESULT(-1); // clicks pass through
+        }
+        DefWindowProcW(h, m, wp, lp)
+    }
+
+    unsafe fn create() -> Option<HWND> {
+        let inst = GetModuleHandleW(None).ok()?;
+        let class = w!("MarshallFlowBlur");
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0), ..Default::default() };
+        RegisterClassW(&wc);
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, class, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, inst, None).ok()?;
+        let user = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let f = GetProcAddress(user, s!("SetWindowCompositionAttribute"))?;
+        let f: unsafe extern "system" fn(HWND, *mut Attr) -> BOOL = std::mem::transmute(f);
+        let mut a = Accent { state: 4, flags: 0, color: 0x0100_0000, anim: 0 }; // acrylic blur
+        let mut d = Attr { attr: 19, data: &mut a as *mut _ as *mut c_void, size: std::mem::size_of::<Accent>() };
+        let _ = f(h, &mut d);
+        Some(h)
+    }
+
+    static LAST: std::sync::Mutex<[i32; 5]> = std::sync::Mutex::new([0; 5]);
+
+    /// r = x, y, width, height inside the dock window
+    pub unsafe fn place(dock: HWND, r: [f32; 4], radius: f32, show: bool) {
+        let mut h = HWND(WIN.load(Relaxed) as *mut c_void);
+        if !show {
+            if !h.is_invalid() {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+            return;
+        }
+        if h.is_invalid() {
+            let Some(n) = create() else { return };
+            h = n;
+            WIN.store(h.0 as isize, Relaxed);
+        }
+        let mut d = RECT::default();
+        let _ = GetWindowRect(dock, &mut d);
+        let now = [d.left + r[0].round() as i32, d.top + r[1].round() as i32, r[2].round() as i32, r[3].round() as i32, (radius * 2.0) as i32];
+        let _ = SetWindowPos(h, dock, now[0], now[1], now[2], now[3], SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let mut last = LAST.lock().unwrap();
+        if *last != now {
+            *last = now;
+            // the system owns the region after this call
+            let rgn = CreateRoundRectRgn(0, 0, now[2] + 1, now[3] + 1, now[4], now[4]);
+            SetWindowRgn(h, rgn, true);
+        }
+    }
 }
