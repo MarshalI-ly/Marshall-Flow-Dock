@@ -548,6 +548,15 @@ unsafe fn set_taskbar(show: bool) {
     }
     for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
         if let Ok(h) = FindWindowW(cls, PCWSTR::null()) {
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let ghost = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+            if show {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongW(h, GWL_EXSTYLE, (ex & !WS_EX_TRANSPARENT.0) as i32);
+            } else {
+                SetWindowLongW(h, GWL_EXSTYLE, (ex | ghost) as i32);
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+            }
             let _ = ShowWindow(h, cmd);
         }
     }
@@ -2093,6 +2102,18 @@ unsafe fn zoom_restore(target: HWND) {
     }
 }
 
+unsafe fn bring(h: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    let me = GetCurrentThreadId();
+    let other = GetWindowThreadProcessId(GetForegroundWindow(), None);
+    let joined = other != 0 && other != me && AttachThreadInput(me, other, true).as_bool();
+    let _ = BringWindowToTop(h);
+    let _ = SetForegroundWindow(h);
+    if joined {
+        let _ = AttachThreadInput(me, other, false);
+    }
+}
+
 unsafe fn launch_or_focus(it: &Item) {
     if it.hwnd.is_some() {
         let wins = picker::windows_of(&it.path);
@@ -2115,7 +2136,7 @@ unsafe fn launch_or_focus(it: &Item) {
             if IsIconic(h).as_bool() {
                 zoom_restore(h);
             }
-            let _ = SetForegroundWindow(h);
+            bring(h);
             return;
         }
     }
@@ -6493,7 +6514,7 @@ mod picker {
         if IsIconic(t).as_bool() {
             let _ = ShowWindow(t, SW_RESTORE);
         }
-        let _ = SetForegroundWindow(t);
+        super::bring(t);
         close();
     }
 

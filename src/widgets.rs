@@ -176,6 +176,17 @@ unsafe fn hide_grid() {
     }
 }
 
+unsafe fn sunk(h: HWND) -> bool {
+    let mut n = GetWindow(desktop(), GW_HWNDNEXT);
+    while let Ok(w) = n {
+        if w == h {
+            return true;
+        }
+        n = GetWindow(w, GW_HWNDNEXT);
+    }
+    false
+}
+
 /// (text, size, top)
 fn content(i: usize, font: usize, s: &State) -> Vec<(String, f32, f32)> {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -457,6 +468,7 @@ unsafe fn run() {
     let mut images: HashMap<String, (usize, u32)> = HashMap::new();
     let mut shown: HashMap<usize, (isize, String)> = HashMap::new();
     let start = std::time::Instant::now();
+    let (mut last, mut checked) = (start, start);
     let mut shapes: HashMap<String, Option<f32>> = HashMap::new();
     let mut msg = MSG::default();
     loop {
@@ -477,6 +489,12 @@ unsafe fn run() {
             keep
         });
         dragging(&mut shapes);
+        let dt = last.elapsed().as_secs_f32().min(0.1);
+        last = std::time::Instant::now();
+        let check = checked.elapsed().as_millis() > 500;
+        if check {
+            checked = last;
+        }
         let mut animated = false;
         let (any_big, playing) = { let s = S.lock().unwrap(); (s.list.iter().any(|w| big(w).is_some()), s.playing) };
         if any_big {
@@ -484,10 +502,10 @@ unsafe fn run() {
             let t = start.elapsed().as_secs_f32();
             for (i, b) in bars.iter_mut().enumerate() {
                 let wave = 0.3 + 0.7 * ((i as f32 * 1.7 + t * 7.0).sin() * (i as f32 * 0.6 - t * 4.0).cos()).abs();
-                *b = (loud * wave * 1.3).max(*b * 0.75);
+                *b = (loud * wave * 1.3).max(*b * (-6.0 * dt).exp());
             }
             if playing {
-                angle = (angle + 0.045) % std::f32::consts::TAU;
+                angle = (angle + 1.1 * dt) % std::f32::consts::TAU;
             }
             animated = playing || bars.iter().any(|b| *b > 0.02);
             let at = std::fs::metadata(crate::data_dir().join("cover.img")).and_then(|m| m.modified()).ok();
@@ -510,6 +528,7 @@ unsafe fn run() {
                     e.hwnd = w.hwnd;
                 }
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                settle(h);
                 shown.insert(id, (w.hwnd, String::new()));
             }
             let mut img = (0usize, 1u32);
@@ -537,13 +556,13 @@ unsafe fn run() {
                 }
             }
             let busy = { let s = S.lock().unwrap(); s.drag.is_some() || s.placing.is_some() };
-            if !busy {
+            if !busy && check && sunk(h) {
                 settle(h);
             }
         }
         placing();
         let busy = { let s = S.lock().unwrap(); s.placing.is_some() || s.drag.is_some() };
-        MsgWaitForMultipleObjects(None, false, if busy { 10 } else if animated { 40 } else { 100 }, QS_ALLINPUT);
+        MsgWaitForMultipleObjects(None, false, if busy { 10 } else if animated { 15 } else { 100 }, QS_ALLINPUT);
     }
 }
 
