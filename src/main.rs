@@ -68,7 +68,6 @@ const LROW: f32 = 58.0;
 const LROWS: usize = 5;
 const LH: f32 = LHEAD + LROWS as f32 * LROW + 12.0;
 const MENU_W: f32 = 250.0;
-const WM_WINKEY: u32 = WM_APP + 1;
 const RADIUS: f32 = 28.0;
 
 const SEP_W: f32 = 17.0;
@@ -132,7 +131,7 @@ const TILES: usize = 24;
 static UWP: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static UWP_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Store (UWP) apps like WhatsApp have no Start Menu shortcut file, so ask PowerShell for them.
+/// Many apps have no Start Menu shortcut file, so also ask Windows for its own app list.
 fn uwp_refresh() {
     std::thread::spawn(|| {
         let out = hidden_cmd(
@@ -151,7 +150,7 @@ fn uwp_refresh() {
         for line in txt.lines() {
             let Some((name, id)) = line.trim().rsplit_once('|') else { continue };
             let (name, id) = (name.trim(), id.trim());
-            if name.is_empty() || !id.contains('!') || name.to_lowercase().contains("uninstall") {
+            if name.is_empty() || id.starts_with("http") || name.to_lowercase().contains("uninstall") {
                 continue;
             }
             v.push((name.to_string(), format!("shell:AppsFolder\\{id}")));
@@ -165,7 +164,7 @@ fn uwp_refresh() {
 fn uwp_apps() -> Vec<(String, String)> {
     let stale = match UWP_AT.lock() {
         Ok(mut g) => {
-            let st = g.map_or(true, |t| t.elapsed() > Duration::from_secs(600));
+            let st = g.map_or(true, |t| t.elapsed() > Duration::from_secs(60));
             if st {
                 *g = Some(Instant::now());
             }
@@ -179,14 +178,33 @@ fn uwp_apps() -> Vec<(String, String)> {
     UWP.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// Tools and leftovers nobody browses for: left out of "All apps", still found by typing.
+fn is_junk(name: &str) -> bool {
+    let n = name.to_lowercase();
+    const PARTS: &[&str] = &[
+        "help", "readme", "read me", "documentation", "manual", "website", "release notes", "license", "setup", "installer",
+        "check for", "about java", "configure java", "application verifier", "administrative tools", "windows tools",
+        "recovery", "diagnostic", "debug", "odbc", "iscsi", "command prompt", "powershell", "developer",
+    ];
+    const EXACT: &[&str] = &[
+        "character map", "component services", "computer management", "disk cleanup", "event viewer", "performance monitor",
+        "print management", "registry editor", "resource monitor", "services", "steps recorder", "system configuration",
+        "system information", "task scheduler", "defragment and optimize drives", "magnifier", "narrator", "on-screen keyboard",
+        "speech recognition", "windows speech recognition", "math input panel", "windows fax and scan", "run",
+    ];
+    PARTS.iter().any(|w| n.contains(w)) || EXACT.contains(&n.as_str())
+}
+
 /// Start menu shortcuts + Store apps: (name, path), sorted by name.
 fn scan_apps() -> Vec<(String, String)> {
-    fn walk(d: &Path, out: &mut Vec<(String, String)>) {
+    fn walk(d: &Path, out: &mut Vec<(String, String)>, deep: bool) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
-                walk(&p, out);
+                if deep {
+                    walk(&p, out, deep);
+                }
                 continue;
             }
             let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -202,7 +220,12 @@ fn scan_apps() -> Vec<(String, String)> {
     let mut v = Vec::new();
     for var in ["ProgramData", "APPDATA"] {
         if let Ok(r) = std::env::var(var) {
-            walk(&Path::new(&r).join("Microsoft\\Windows\\Start Menu\\Programs"), &mut v);
+            walk(&Path::new(&r).join("Microsoft\\Windows\\Start Menu\\Programs"), &mut v, true);
+        }
+    }
+    for var in ["PUBLIC", "USERPROFILE", "OneDrive"] {
+        if let Ok(r) = std::env::var(var) {
+            walk(&Path::new(&r).join("Desktop"), &mut v, false);
         }
     }
     v.extend(uwp_apps());
@@ -2317,7 +2340,7 @@ impl App {
     fn matches(&self) -> Vec<usize> {
         let q = String::from_utf16_lossy(&self.query).trim().to_lowercase();
         let recent = load_recent();
-        let mut v: Vec<usize> = (0..self.apps.len()).filter(|&i| self.apps[i].0.to_lowercase().contains(&q)).collect();
+        let mut v: Vec<usize> = (0..self.apps.len()).filter(|&i| self.apps[i].0.to_lowercase().contains(&q) && (!q.is_empty() || !is_junk(&self.apps[i].0))).collect();
         v.sort_by_cached_key(|&i| {
             let n = self.apps[i].0.to_lowercase();
             (!n.starts_with(&q) && !q.is_empty(), recent_rank(&recent, &n), n)
@@ -3962,7 +3985,8 @@ impl App {
 
     unsafe fn on_click(&mut self, z: Zone) {
         if z == Zone::MLogo {
-            if self.search_active { self.end_search(true) } else { self.begin_search() }
+            self.end_search(false);
+            press_win(None); // normal Windows Start menu
             return;
         }
         if let Zone::Tile(i) = z {
@@ -4099,13 +4123,10 @@ impl App {
     }
 }
 
-// ---------------------------------------------------------------- Windows key opens the M search
+// ---------------------------------------------------------------- Alt+Space hook (the Windows key is left to Windows)
 static DOCK: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
-static WIN_DOWN: AtomicBool = AtomicBool::new(false);
-static COMBO: AtomicBool = AtomicBool::new(false);
 static SPACE_HELD: AtomicBool = AtomicBool::new(false);
-static WIN_KEY: AtomicU32 = AtomicU32::new(0x5B);
 
 unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
@@ -4127,35 +4148,6 @@ unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     }
                     return LRESULT(1);
                 }
-            }
-            let ext = if k.flags.0 & 0x01 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
-            if k.vkCode == 0x5B || k.vkCode == 0x5C {
-                // hold the Windows key back, so Windows never sees a lone tap of it
-                if !up && !PAUSED.load(Relaxed) {
-                    if !WIN_DOWN.swap(true, Relaxed) {
-                        WIN_KEY.store(k.vkCode, Relaxed);
-                        COMBO.store(false, Relaxed);
-                    }
-                    return LRESULT(1);
-                }
-                if up && WIN_DOWN.swap(false, Relaxed) && !COMBO.load(Relaxed) {
-                    // a blank key lets the dock take keyboard focus
-                    keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    let _ = PostMessageW(HWND(DOCK.load(Relaxed) as *mut c_void), WM_WINKEY, WPARAM(0), LPARAM(0));
-                    return LRESULT(1);
-                }
-            } else if !up && WIN_DOWN.load(Relaxed) && !COMBO.swap(true, Relaxed) {
-                // Win+something: now hand Windows the key we held back, then this one, in order
-                if k.vkCode == 'L' as u32 {
-                    // Windows ignores a simulated Win+L, so lock directly
-                    WIN_DOWN.store(false, Relaxed);
-                    let _ = std::process::Command::new("rundll32.exe").arg("user32.dll,LockWorkStation").spawn();
-                } else {
-                    keybd_event(WIN_KEY.load(Relaxed) as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
-                    keybd_event(k.vkCode as u8, k.scanCode as u8, ext, 0);
-                }
-                return LRESULT(1);
             }
         }
     }
@@ -6014,14 +6006,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
-        WM_WINKEY => {
-            if (*p).search_active {
-                (*p).end_search(true);
-            } else {
-                (*p).begin_search();
-            }
-            LRESULT(0)
-        }
         WM_KILLFOCUS => {
             if (*p).search_active {
                 (*p).end_search(false);
@@ -6399,6 +6383,7 @@ unsafe fn run() -> Result<()> {
     SetTimer(hwnd, TIMER_SLOW, 1000, None);
     log("7 window shown");
     hook_win_key(hwnd);
+    uwp_apps(); // load the app list now, so the first search is complete
     (*ptr).wake();
     (*ptr).tick();
     log("8 first frame drawn");
