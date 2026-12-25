@@ -68,6 +68,7 @@ const LROW: f32 = 58.0;
 const LROWS: usize = 5;
 const LH: f32 = LHEAD + LROWS as f32 * LROW + 12.0;
 const MENU_W: f32 = 250.0;
+const WM_WINKEY: u32 = WM_APP + 1;
 const RADIUS: f32 = 28.0;
 
 const SEP_W: f32 = 17.0;
@@ -3985,8 +3986,7 @@ impl App {
 
     unsafe fn on_click(&mut self, z: Zone) {
         if z == Zone::MLogo {
-            self.end_search(false);
-            press_win(None); // normal Windows Start menu
+            if self.search_active { self.end_search(true) } else { self.begin_search() }
             return;
         }
         if let Zone::Tile(i) = z {
@@ -4123,10 +4123,13 @@ impl App {
     }
 }
 
-// ---------------------------------------------------------------- Alt+Space hook (the Windows key is left to Windows)
+// ---------------------------------------------------------------- Windows key opens the M search
 static DOCK: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static WIN_DOWN: AtomicBool = AtomicBool::new(false);
+static COMBO: AtomicBool = AtomicBool::new(false);
 static SPACE_HELD: AtomicBool = AtomicBool::new(false);
+static WIN_KEY: AtomicU32 = AtomicU32::new(0x5B);
 
 unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
@@ -4148,6 +4151,35 @@ unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     }
                     return LRESULT(1);
                 }
+            }
+            let ext = if k.flags.0 & 0x01 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+            if k.vkCode == 0x5B || k.vkCode == 0x5C {
+                // hold the Windows key back, so Windows never sees a lone tap of it
+                if !up && !PAUSED.load(Relaxed) {
+                    if !WIN_DOWN.swap(true, Relaxed) {
+                        WIN_KEY.store(k.vkCode, Relaxed);
+                        COMBO.store(false, Relaxed);
+                    }
+                    return LRESULT(1);
+                }
+                if up && WIN_DOWN.swap(false, Relaxed) && !COMBO.load(Relaxed) {
+                    // a blank key lets the dock take keyboard focus
+                    keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    let _ = PostMessageW(HWND(DOCK.load(Relaxed) as *mut c_void), WM_WINKEY, WPARAM(0), LPARAM(0));
+                    return LRESULT(1);
+                }
+            } else if !up && WIN_DOWN.load(Relaxed) && !COMBO.swap(true, Relaxed) {
+                // Win+something: now hand Windows the key we held back, then this one, in order
+                if k.vkCode == 'L' as u32 {
+                    // Windows ignores a simulated Win+L, so lock directly
+                    WIN_DOWN.store(false, Relaxed);
+                    let _ = std::process::Command::new("rundll32.exe").arg("user32.dll,LockWorkStation").spawn();
+                } else {
+                    keybd_event(WIN_KEY.load(Relaxed) as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+                    keybd_event(k.vkCode as u8, k.scanCode as u8, ext, 0);
+                }
+                return LRESULT(1);
             }
         }
     }
@@ -6003,6 +6035,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 0x73 => (*p).end_search(true), // Alt+F4 closes the panel, not the dock
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_WINKEY => {
+            if (*p).search_active {
+                (*p).end_search(true);
+            } else {
+                (*p).begin_search();
             }
             LRESULT(0)
         }
